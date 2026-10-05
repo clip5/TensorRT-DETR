@@ -1,265 +1,244 @@
 /**
  * @file core.hpp
- * @brief 定义了 TensorRT 日志记录器和 CUDA 图管理类的接口
- * @date 2025-01-09
+ * @brief TensorRT 运行时封装：日志器、引擎管理器与 CUDA 图
+ * @date 2026-10-05
  *
+ * @copyright Copyright (c) 2026 TensorRT-DETR Authors. All Rights Reserved.
  */
 
 #pragma once
 
 #include <NvInferPlugin.h>
 
-#include <map>
+#include <cuda_runtime.h>
+
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace trtdetr {
 
-/**
- * @class TRTLogger
- * @brief TensorRT 日志记录器类，继承自 nvinfer1::ILogger。
- * 用于管理 TensorRT 的日志记录行为，支持设置日志级别并重写日志记录方法。
- */
+// ---------------------------------------------------------------------------
+// TRTLogger: TensorRT 日志器，将 TRT 日志按级别过滤后输出到 stderr
+// ---------------------------------------------------------------------------
 class TRTLogger : public nvinfer1::ILogger {
 public:
-    /**
-     * @brief 构造函数，允许设置日志级别，默认为 INFO。
-     * @param severity 日志级别，默认为 nvinfer1::ILogger::Severity::kINFO。
-     */
-    explicit TRTLogger(nvinfer1::ILogger::Severity severity = nvinfer1::ILogger::Severity::kINFO);
+    explicit TRTLogger(Severity level = Severity::kINFO) : level_(level) {}
 
-    // 禁用拷贝和移动语义
-    TRTLogger(const TRTLogger&)            = delete;  // < 禁用拷贝构造函数
-    TRTLogger& operator=(const TRTLogger&) = delete;  // < 禁用拷贝赋值运算符
-    TRTLogger(TRTLogger&&)                 = delete;  // < 禁用移动构造函数
-    TRTLogger& operator=(TRTLogger&&)      = delete;  // < 禁用移动赋值运算符
+    TRTLogger(const TRTLogger&)            = delete;
+    TRTLogger& operator=(const TRTLogger&) = delete;
 
-    /**
-     * @brief 重写 TensorRT 的日志记录方法。
-     * @param severity 日志级别。
-     * @param msg 日志消息。
-     */
-    void log(nvinfer1::ILogger::Severity severity, const char* msg) noexcept override;
-
-private:
-    nvinfer1::ILogger::Severity severity_;  // < 当前日志级别
-
-    /**
-     * @brief 日志级别与前缀的映射表。
-     * 用于将日志级别转换为可读的字符串前缀。
-     */
-    static const std::map<nvinfer1::ILogger::Severity, std::string> severity_map_;
-};
-
-/**
- * @class TRTManager
- * @brief TensorRT 管理器类，用于管理 TensorRT 的上下文、引擎和运行时。
- * 提供初始化、克隆、设置张量地址、设置输入形状、执行推理等方法。
- */
-class TRTManager {
-public:
-    /**
-     * @brief 默认构造函数。
-     */
-    TRTManager();
-
-    /**
-     * @brief 析构函数。
-     */
-    ~TRTManager();
-
-    // 禁用拷贝和移动语义
-    TRTManager(const TRTManager&)            = delete;  // < 禁用拷贝构造函数
-    TRTManager& operator=(const TRTManager&) = delete;  // < 禁用拷贝赋值运算符
-    TRTManager(TRTManager&&)                 = delete;  // < 禁用移动构造函数
-    TRTManager& operator=(TRTManager&&)      = delete;  // < 禁用移动赋值运算符
-
-    /**
-     * @brief 初始化方法，用于加载 TensorRT 引擎。
-     * @param blob 包含引擎数据的指针。
-     * @param size 引擎数据的大小。
-     */
-    void initialize(void const* blob, std::size_t size);
-
-    /**
-     * @brief 克隆方法，返回一个 TRTManager 的独占指针。
-     * @return std::unique_ptr<TRTManager> 克隆的 TRTManager 对象。
-     */
-    std::unique_ptr<TRTManager> clone() const;
-
-    /**
-     * @brief 设置张量地址。
-     * @param tensorName 张量名称。
-     * @param data 张量数据指针。
-     * @return bool 设置是否成功。
-     */
-    bool setTensorAddress(char const* tensorName, void* data);
-
-    /**
-     * @brief 设置输入形状。
-     * @param tensorName 张量名称。
-     * @param dims 张量维度。
-     * @return bool 设置是否成功。
-     */
-    bool setInputShape(char const* tensorName, nvinfer1::Dims const& dims);
-
-    /**
-     * @brief 在指定的 CUDA 流上执行推理。
-     * @param stream CUDA 流。
-     * @return bool 推理是否成功。
-     */
-    bool enqueueV3(cudaStream_t stream);
-
-    /**
-     * @brief 获取张量的形状。
-     * @param tensorName 张量名称。
-     * @return nvinfer1::Dims 张量的形状。
-     */
-    nvinfer1::Dims getTensorShape(char const* tensorName) const noexcept;
-
-    /**
-     * @brief 获取张量的数据类型。
-     * @param tensorName 张量名称。
-     * @return nvinfer1::DataType 张量的数据类型。
-     */
-    nvinfer1::DataType getTensorDataType(char const* tensorName) const noexcept;
-
-    /**
-     * @brief 获取张量的输入输出模式。
-     * @param tensorName 张量名称。
-     * @return nvinfer1::TensorIOMode 张量的输入输出模式。
-     */
-    nvinfer1::TensorIOMode getTensorIOMode(char const* tensorName) const noexcept;
-
-    /**
-     * @brief 获取指定配置文件的张量形状。
-     * @param tensorName 张量名称。
-     * @param profileIndex 配置文件索引。
-     * @param select 配置文件选择器。
-     * @return nvinfer1::Dims 张量的形状。
-     */
-    nvinfer1::Dims getProfileShape(char const* tensorName, int32_t profileIndex, nvinfer1::OptProfileSelector select) const noexcept;
-
-    /**
-     * @brief 获取输入输出张量的数量。
-     * @return int32_t 输入输出张量的数量。
-     */
-    int32_t getNbIOTensors() const noexcept;
-
-    /**
-     * @brief 获取指定索引的输入输出张量名称。
-     * @param index 张量索引。
-     * @return char const* 张量名称。
-     */
-    char const* getIOTensorName(int32_t index) const noexcept;
+    void log(Severity severity, const char* msg) noexcept override {
+        if (severity > level_) return;
+        const char* tag = "[TRT] ";
+        switch (severity) {
+            case Severity::kINTERNAL_ERROR: tag = "[TRT][FATAL] "; break;
+            case Severity::kERROR:          tag = "[TRT][ERROR] "; break;
+            case Severity::kWARNING:        tag = "[TRT][WARN ] "; break;
+            case Severity::kINFO:           tag = "[TRT][INFO ] "; break;
+            case Severity::kVERBOSE:        tag = "[TRT][DEBUG] "; break;
+        }
+        std::fprintf(stderr, "%s%s\n", tag, msg);
+    }
 
 private:
-    std::unique_ptr<nvinfer1::IExecutionContext> context_;  // < TensorRT 执行上下文
-    std::shared_ptr<nvinfer1::ICudaEngine>       engine_;   // < TensorRT CUDA 引擎
-    std::unique_ptr<nvinfer1::IRuntime>          runtime_;  // < TensorRT 运行时
-    std::unique_ptr<TRTLogger>                   logger_;   // < TensorRT 日志记录器
+    Severity level_;
 };
 
-/**
- * @brief CUDA 图类，负责管理 CUDA 图的创建、执行、捕获等操作
- *
- * 该类封装了 CUDA 图的相关操作，包括捕获、执行、初始化节点、更新节点参数等。
- * CUDA 图是一种高效的 CUDA 操作执行模型，可以显著提高一些重复性操作的性能。
- */
+// ---------------------------------------------------------------------------
+// checkCuda: CUDA 调用失败时抛出异常的辅助函数
+// ---------------------------------------------------------------------------
+inline void checkCuda(cudaError_t err, const char* what) {
+    if (err != cudaSuccess) {
+        throw std::runtime_error(std::string(what) + " failed: " + cudaGetErrorString(err));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CudaGraph: 流捕获 / 实例化 / 重放封装
+//
+// 典型流程：
+//   1. 预热后 beginCapture(stream)；
+//   2. 在 stream 上执行需要捕获的操作（memcpy、kernel、enqueueV3 等）；
+//   3. endCapture(stream) 完成捕获并实例化；
+//   4. 如需在重放间修改节点参数，先 initializeNodes() 拿到节点句柄，
+//      再用 updateKernelNodeParams / updateMemcpyNodeParams 修改；
+//   5. 每次重放调用 launch(stream)。
+// ---------------------------------------------------------------------------
 class CudaGraph {
 public:
-    explicit CudaGraph() = default;
+    CudaGraph() = default;
     ~CudaGraph() { destroy(); }
+
     CudaGraph(const CudaGraph&)            = delete;
     CudaGraph& operator=(const CudaGraph&) = delete;
-    CudaGraph(CudaGraph&&)                 = delete;
-    CudaGraph& operator=(CudaGraph&&)      = delete;
 
-    /**
-     * @brief 销毁 CUDA 图和执行图资源
-     *
-     * 销毁 `graphExec_` 和 `graph_`，释放与 CUDA 图相关的所有资源。
-     */
-    void destroy();
+    /// 释放图与执行实例
+    void destroy() {
+        if (exec_) {
+            cudaGraphExecDestroy(exec_);
+            exec_ = nullptr;
+        }
+        if (graph_) {
+            cudaGraphDestroy(graph_);
+            graph_ = nullptr;
+        }
+        nodes_.clear();
+    }
 
-    /**
-     * @brief 开始捕获 CUDA 图
-     *
-     * 开始在指定的流中捕获 CUDA 操作。捕获模式为 `cudaStreamCaptureModeThreadLocal`。
-     *
-     * @param stream 要捕获的 CUDA 流。
-     */
-    void beginCapture(cudaStream_t stream);
+    void beginCapture(cudaStream_t stream) {
+        checkCuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
+    }
 
-    /**
-     * @brief 结束捕获 CUDA 图
-     *
-     * 完成捕获并实例化图执行句柄。
-     *
-     * @param stream 要结束捕获的 CUDA 流。
-     */
-    void endCapture(cudaStream_t stream);
+    void endCapture(cudaStream_t stream) {
+        cudaError_t err = cudaStreamEndCapture(stream, &graph_);
+        if (err != cudaSuccess) {
+            graph_ = nullptr;
+            checkCuda(err, "cudaStreamEndCapture");
+        }
+        err = cudaGraphInstantiate(&exec_, graph_, 0);
+        if (err != cudaSuccess) {
+            cudaGraphDestroy(graph_);
+            graph_ = nullptr;
+            checkCuda(err, "cudaGraphInstantiate");
+        }
+    }
 
-    /**
-     * @brief 启动 CUDA 图
-     *
-     * 在指定的流中执行 CUDA 图并同步流。
-     *
-     * @param stream 要启动 CUDA 图的流。
-     */
-    void launch(cudaStream_t stream);
+    void launch(cudaStream_t stream) {
+        checkCuda(cudaGraphLaunch(exec_, stream), "cudaGraphLaunch");
+    }
 
-    /**
-     * @brief 初始化图中的节点
-     *
-     * 获取并初始化 CUDA 图中的节点。如果 `num` 为 0，则自动获取节点数。
-     *
-     * @param num 要初始化的节点数量。
-     * @throws std::runtime_error 如果图中没有节点。
-     */
-    void initializeNodes(size_t num = 0);
+    bool valid() const { return exec_ != nullptr; }
 
-    /**
-     * @brief 更新内核节点的参数
-     *
-     * 更新指定内核节点的参数。
-     *
-     * @param index 节点的索引。
-     * @param kernelParams 新的内核参数。
-     *
-     * @throws std::runtime_error 如果指定的节点不是内核节点。
-     */
-    void updateKernelNodeParams(size_t index, void** kernelParams);
+    /// 获取节点句柄；count 为 0 时自动枚举全部节点
+    void initializeNodes(size_t count = 0) {
+        if (graph_ == nullptr) {
+            throw std::runtime_error("CudaGraph: graph not captured yet");
+        }
+        size_t n = count;
+        if (n == 0) {
+            checkCuda(cudaGraphGetNodes(graph_, nullptr, &n), "cudaGraphGetNodes");
+        }
+        if (n == 0) {
+            throw std::runtime_error("CudaGraph: captured graph is empty");
+        }
+        std::vector<cudaGraphNode_t> tmp(n);
+        checkCuda(cudaGraphGetNodes(graph_, tmp.data(), &n), "cudaGraphGetNodes");
+        nodes_.assign(tmp.begin(), tmp.begin() + n);
+    }
 
-    /**
-     * @brief 更新 memcpy 节点的参数
-     *
-     * 更新指定 memcpy 节点的参数。
-     *
-     * @param index 节点的索引。
-     * @param src 源内存地址。
-     * @param dst 目标内存地址。
-     * @param size 要复制的大小。
-     *
-     * @throws std::runtime_error 如果指定的节点不是 memcpy 节点。
-     */
-    void updateMemcpyNodeParams(size_t index, void* src, void* dst, size_t size);
+    /// 修改第 index 个 kernel 节点的启动参数
+    void updateKernelNodeParams(size_t index, void** kernelParams) {
+        cudaKernelNodeParams params{};
+        checkCuda(cudaGraphKernelNodeGetParams(nodes_.at(index), &params), "cudaGraphKernelNodeGetParams");
+        params.kernelParams = kernelParams;
+        checkCuda(cudaGraphExecKernelNodeSetParams(exec_, nodes_[index], &params), "cudaGraphExecKernelNodeSetParams");
+    }
 
-private:
-    /**
-     * @brief 获取节点类型
-     *
-     * 获取指定索引的节点类型。如果节点类型无效，将抛出异常。
-     *
-     * @param index 节点索引。
-     * @return cudaGraphNodeType 节点的类型。
-     */
-    cudaGraphNodeType getNodeType(size_t index);
+    /// 修改第 index 个 memcpy 节点的源/目的地址与大小
+    void updateMemcpyNodeParams(size_t index, void* src, void* dst, size_t bytes) {
+        cudaMemcpy3DParms params{};
+        checkCuda(cudaGraphMemcpyNodeGetParams(nodes_.at(index), &params), "cudaGraphMemcpyNodeGetParams");
+        params.srcPtr = make_cudaPitchedPtr(src, bytes, bytes, 1);
+        params.dstPtr = make_cudaPitchedPtr(dst, bytes, bytes, 1);
+        params.extent = make_cudaExtent(bytes, 1, 1);
+        checkCuda(cudaGraphExecMemcpyNodeSetParams(exec_, nodes_[index], &params), "cudaGraphExecMemcpyNodeSetParams");
+    }
 
 private:
-    std::unique_ptr<cudaGraphNode_t[]> nodes_;                // < 存储图节点的唯一指针
-    cudaGraph_t                        graph_     = nullptr;  // < 图句柄，默认初始化为 nullptr
-    cudaGraphExec_t                    graphExec_ = nullptr;  // < 执行图句柄，默认初始化为 nullptr
+    cudaGraph_t                graph_ = nullptr;
+    cudaGraphExec_t            exec_  = nullptr;
+    std::vector<cudaGraphNode_t> nodes_;
+};
+
+// ---------------------------------------------------------------------------
+// TRTManager: 持有 runtime / engine / context 三件套，封装推理调用
+// ---------------------------------------------------------------------------
+class TRTManager {
+public:
+    TRTManager() = default;
+    ~TRTManager() = default;
+
+    TRTManager(const TRTManager&)            = delete;
+    TRTManager& operator=(const TRTManager&) = delete;
+
+    /// 反序列化引擎并创建执行上下文；runtime 必须活得比 engine 久，故按此顺序声明成员
+    void initialize(const void* blob, std::size_t size) {
+        logger_ = std::make_unique<TRTLogger>(nvinfer1::ILogger::Severity::kWARNING);
+        runtime_.reset(nvinfer1::createInferRuntime(*logger_));
+        if (!runtime_) throw std::runtime_error("createInferRuntime failed");
+
+        engine_.reset(runtime_->deserializeCudaEngine(blob, size));
+        if (!engine_) throw std::runtime_error("deserializeCudaEngine failed");
+
+        context_.reset(engine_->createExecutionContext());
+        if (!context_) throw std::runtime_error("createExecutionContext failed");
+
+        initPluginOnce();
+    }
+
+    /// 共享 engine/runtime/logger，仅新建一份 context（用于多线程克隆）
+    std::unique_ptr<TRTManager> clone() const {
+        if (!engine_) throw std::runtime_error("TRTManager::clone before initialize");
+        auto dup = std::make_unique<TRTManager>();
+        dup->logger_  = logger_;
+        dup->runtime_ = runtime_;
+        dup->engine_  = engine_;
+        dup->context_.reset(engine_->createExecutionContext());
+        if (!dup->context_) throw std::runtime_error("clone: createExecutionContext failed");
+        return dup;
+    }
+
+    bool setTensorAddress(const char* name, void* data) {
+        return context_->setTensorAddress(name, data);
+    }
+
+    bool setInputShape(const char* name, const nvinfer1::Dims& dims) {
+        return context_->setInputShape(name, dims);
+    }
+
+    bool enqueueV3(cudaStream_t stream) {
+        return context_->enqueueV3(stream);
+    }
+
+    nvinfer1::Dims getTensorShape(const char* name) const noexcept {
+        return engine_->getTensorShape(name);
+    }
+
+    nvinfer1::DataType getTensorDataType(const char* name) const noexcept {
+        return engine_->getTensorDataType(name);
+    }
+
+    nvinfer1::TensorIOMode getTensorIOMode(const char* name) const noexcept {
+        return engine_->getTensorIOMode(name);
+    }
+
+    nvinfer1::Dims getProfileShape(const char* name, int profile, nvinfer1::OptProfileSelector sel) const noexcept {
+        return engine_->getProfileShape(name, profile, sel);
+    }
+
+    int32_t getNbIOTensors() const noexcept {
+        return engine_->getNbIOTensors();
+    }
+
+    const char* getIOTensorName(int32_t index) const noexcept {
+        return engine_->getIOTensorName(index);
+    }
+
+private:
+    /// initLibNvInferPlugins 只需调用一次
+    static void initPluginOnce() {
+        static bool done = []() {
+            return initLibNvInferPlugins(nullptr, "");
+        }();
+        (void)done;
+    }
+
+    std::shared_ptr<nvinfer1::IRuntime>          runtime_;  // 共享持有，clone 后仍需存活
+    std::shared_ptr<nvinfer1::ICudaEngine>       engine_;
+    std::unique_ptr<nvinfer1::IExecutionContext> context_;
+    std::shared_ptr<TRTLogger>                   logger_;
 };
 
 }  // namespace trtdetr

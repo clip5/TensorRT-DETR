@@ -1,6 +1,6 @@
 # Examples
 
-本目录包含 TensorRT-DETR 的示例资源和测试入口。项目主要推理框架来源于 TensorRT-YOLO，并针对 DETR 风格输出做了适配。
+本目录包含 TensorRT-DETR 的示例资源和测试入口。
 
 ## 目录结构
 

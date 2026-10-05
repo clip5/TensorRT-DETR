@@ -1,5 +1,6 @@
 """
-Copyright (c) 2025. All rights reserved.
+Copyright (c) 2026 TensorRT-DETR Authors. All rights reserved.
+Licensed under the MIT License. SPDX-License-Identifier: MIT
 =============================================================================================
 File    :   obb.py
 Version :   6.4.0

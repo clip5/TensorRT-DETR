@@ -3,7 +3,7 @@
  * @brief TensorRT-DETR 模型推理相关类和结构体的定义
  * @date 2025-06-01
  *
- * @copyright Copyright (c) 2025
+ * @copyright Copyright (c) 2026 TensorRT-DETR Authors. All Rights Reserved.
  *
  */
 

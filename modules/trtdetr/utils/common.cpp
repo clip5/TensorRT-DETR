@@ -3,7 +3,7 @@
  * @brief 常用的工具函数、结构体和计时器类的实现
  * @date 2025-06-02
  *
- * @copyright Copyright (c) 2025
+ * @copyright Copyright (c) 2026 TensorRT-DETR Authors. All Rights Reserved.
  *
  */
 

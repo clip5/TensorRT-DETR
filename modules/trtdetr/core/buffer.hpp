@@ -1,277 +1,199 @@
 /**
  * @file buffer.hpp
- * @brief 定义了用于管理内存操作的抽象基类 Buffer 和几种具体的 Buffer 类型
- * @date 2025-01-08
+ * @brief 推理用内存缓冲：统一 Buffer 按 MemoryType 选择分配策略
+ * @date 2026-10-05
  *
+ * @copyright Copyright (c) 2026 TensorRT-DETR Authors. All Rights Reserved.
  */
 
 #pragma once
 
 #include <NvInferRuntime.h>
 
-#include <cstdint>
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <functional>
 #include <memory>
 #include <numeric>
+#include <stdexcept>
 #include <string>
+
+#include "core/core.hpp"  // checkCuda
 
 namespace trtdetr {
 
 /**
- * @brief 抽象基类 Buffer，用于管理内存操作
+ * @brief 内存策略
  *
+ * - Device:   仅显存。输入张量使用（图像数据经 GPU kernel 写入）。
+ * - Pinned:   锁页主机内存 + 独立显存，需要显式异步拷贝（默认输出策略）。
+ * - Managed:  CUDA 统一内存，主机/设备同一指针，无需显式拷贝。
+ * - Mapped:   锁页主机内存映射到设备地址空间（集成显卡零拷贝）。
  */
-class BaseBuffer {
-public:
-    virtual ~BaseBuffer() = default;
-
-    /**
-     * @brief 分配内存
-     *
-     * @param size 要分配的内存大小
-     */
-    virtual void allocate(size_t size) = 0;
-
-    /**
-     * @brief 释放内存
-     *
-     */
-    virtual void free() = 0;
-
-    /**
-     * @brief 获取设备内存指针
-     *
-     * @return void* 设备内存指针
-     */
-    virtual void* device() = 0;
-
-    /**
-     * @brief 获取主机内存指针
-     *
-     * @return void* 主机内存指针
-     */
-    virtual void* host() = 0;
-
-    /**
-     * @brief 获取内存大小
-     *
-     * @return size_t 内存大小
-     */
-    virtual size_t size() const = 0;
-
-    /**
-     * @brief 从主机到设备拷贝数据
-     *
-     * @param stream CUDA流
-     */
-    virtual void hostToDevice(cudaStream_t stream = nullptr) = 0;
-
-    /**
-     * @brief 从设备到主机拷贝数据
-     *
-     * @param stream CUDA流
-     */
-    virtual void deviceToHost(cudaStream_t stream = nullptr) = 0;
+enum class MemoryType {
+    Device,
+    Pinned,
+    Managed,
+    Mapped,
 };
 
 /**
- * @brief DeviceBuffer 类，表示设备内存
+ * @brief 单一缓冲区类，构造/分配时按 MemoryType 选择 cuda API
  *
+ * 与四类虚继承方案不同：一块缓冲只暴露 host()/device() 两个视图，
+ * hostToDevice/deviceToHost 内部按策略决定是真正拷贝还是 no-op。
  */
-class DeviceBuffer : public BaseBuffer {
+class Buffer {
 public:
-    DeviceBuffer() : size_(0), device_(nullptr) {}
-    DeviceBuffer(const DeviceBuffer&)            = delete;
-    DeviceBuffer& operator=(const DeviceBuffer&) = delete;
-    DeviceBuffer(DeviceBuffer&& other) noexcept;
-    DeviceBuffer& operator=(DeviceBuffer&& other) noexcept;
-    ~DeviceBuffer() { free(); }
+    Buffer() = default;
+    explicit Buffer(MemoryType type) : type_(type) {}
 
-    void   allocate(size_t size) override;
-    void   free() override;
-    void*  device() override;
-    void*  host() override;
-    size_t size() const override;
-    void   hostToDevice(cudaStream_t stream = nullptr) override;
-    void   deviceToHost(cudaStream_t stream = nullptr) override;
+    Buffer(const Buffer&)            = delete;
+    Buffer& operator=(const Buffer&) = delete;
+
+    Buffer(Buffer&& other) noexcept { steal(std::move(other)); }
+    Buffer& operator=(Buffer&& other) noexcept {
+        if (this != &other) {
+            release();
+            steal(std::move(other));
+        }
+        return *this;
+    }
+
+    ~Buffer() { release(); }
+
+    /// 按 bytes_ 分配内存（重复调用会先释放旧内存）
+    void allocate(size_t bytes) {
+        if (bytes == bytes_ && host_ != nullptr) return;  // 已满足，避免反复分配
+        release();
+        bytes_ = bytes;
+        switch (type_) {
+            case MemoryType::Device:
+                checkCuda(cudaMalloc(&device_, bytes_), "cudaMalloc");
+                break;
+            case MemoryType::Pinned:
+                checkCuda(cudaMallocHost(&host_, bytes_), "cudaMallocHost");
+                checkCuda(cudaMalloc(&device_, bytes_), "cudaMalloc");
+                break;
+            case MemoryType::Managed:
+                checkCuda(cudaMallocManaged(&unified_, bytes_), "cudaMallocManaged");
+                host_   = unified_;
+                device_ = unified_;
+                break;
+            case MemoryType::Mapped:
+                checkCuda(cudaHostAlloc(&host_, bytes_, cudaHostAllocMapped), "cudaHostAlloc");
+                checkCuda(cudaHostGetDevicePointer(&device_, host_, 0), "cudaHostGetDevicePointer");
+                break;
+        }
+    }
+
+    void free() { release(); }
+
+    void* device() { return device_; }
+    void* host() { return host_; }
+    size_t size() const { return bytes_; }
+    MemoryType type() const { return type_; }
+
+    /// 主机 -> 设备；Managed/Mapped 无需拷贝
+    void hostToDevice(cudaStream_t stream = nullptr) {
+        if (type_ == MemoryType::Pinned) {
+            checkCuda(cudaMemcpyAsync(device_, host_, bytes_, cudaMemcpyHostToDevice, stream), "hostToDevice");
+        }
+    }
+
+    /// 设备 -> 主机；Managed/Mapped 无需拷贝
+    void deviceToHost(cudaStream_t stream = nullptr) {
+        if (type_ == MemoryType::Pinned) {
+            checkCuda(cudaMemcpyAsync(host_, device_, bytes_, cudaMemcpyDeviceToHost, stream), "deviceToHost");
+        }
+    }
 
 private:
-    void*  device_;  // < 设备内存指针
-    size_t size_;    // < 内存大小
+    void release() {
+        switch (type_) {
+            case MemoryType::Device:
+                if (device_) cudaFree(device_);
+                break;
+            case MemoryType::Pinned:
+                if (host_) cudaFreeHost(host_);
+                if (device_) cudaFree(device_);
+                break;
+            case MemoryType::Managed:
+                if (unified_) cudaFree(unified_);
+                break;
+            case MemoryType::Mapped:
+                if (host_) cudaFreeHost(host_);
+                break;
+        }
+        host_ = device_ = unified_ = nullptr;
+        bytes_ = 0;
+    }
+
+    void steal(Buffer&& other) noexcept {
+        type_    = other.type_;
+        host_    = other.host_;
+        device_  = other.device_;
+        unified_ = other.unified_;
+        bytes_   = other.bytes_;
+        other.host_ = other.device_ = other.unified_ = nullptr;
+        other.bytes_ = 0;
+    }
+
+    MemoryType type_ = MemoryType::Pinned;
+    void*  host_    = nullptr;  // Pinned/Mapped/Managed 的主机视图
+    void*  device_  = nullptr;  // 全部策略的设备视图
+    void*  unified_ = nullptr;  // Managed 的原始分配指针（只此一份，单独释放）
+    size_t bytes_   = 0;
 };
 
 /**
- * @brief DiscreteBuffer 类，表示具有主机和设备内存的分离内存
- *
- */
-class DiscreteBuffer : public BaseBuffer {
-public:
-    DiscreteBuffer() : size_(0), host_(nullptr), device_(nullptr) {}
-    DiscreteBuffer(const DiscreteBuffer&)            = delete;
-    DiscreteBuffer& operator=(const DiscreteBuffer&) = delete;
-    DiscreteBuffer(DiscreteBuffer&& other) noexcept;
-    DiscreteBuffer& operator=(DiscreteBuffer&& other) noexcept;
-    ~DiscreteBuffer() { free(); }
-
-    void   allocate(size_t size) override;
-    void   free() override;
-    void*  device() override;
-    void*  host() override;
-    size_t size() const override;
-    void   hostToDevice(cudaStream_t stream = nullptr) override;
-    void   deviceToHost(cudaStream_t stream = nullptr) override;
-
-private:
-    void*  host_;    // < 主机内存指针
-    void*  device_;  // < 设备内存指针
-    size_t size_;    // < 内存大小
-};
-
-/**
- * @brief UnifiedBuffer 类，表示统一内存（主机和设备共享内存）
- *
- */
-class UnifiedBuffer : public BaseBuffer {
-public:
-    UnifiedBuffer() : size_(0), host_(nullptr), device_(nullptr) {}
-    UnifiedBuffer(const UnifiedBuffer&)            = delete;
-    UnifiedBuffer& operator=(const UnifiedBuffer&) = delete;
-    UnifiedBuffer(UnifiedBuffer&& other) noexcept;
-    UnifiedBuffer& operator=(UnifiedBuffer&& other) noexcept;
-    ~UnifiedBuffer() { free(); }
-
-    void   allocate(size_t size) override;
-    void   free() override;
-    void*  device() override;
-    void*  host() override;
-    size_t size() const override;
-    void   hostToDevice(cudaStream_t stream = nullptr) override;
-    void   deviceToHost(cudaStream_t stream = nullptr) override;
-
-private:
-    void*  host_;    // < 主机内存指针
-    void*  device_;  // < 设备内存指针
-    size_t size_;    // < 内存大小
-};
-
-/**
- * @brief MappedBuffer 类，表示映射内存（主机和设备共享映射内存）
- *
- */
-class MappedBuffer : public BaseBuffer {
-public:
-    MappedBuffer() : size_(0), host_(nullptr), device_(nullptr) {}
-    MappedBuffer(const MappedBuffer&)            = delete;
-    MappedBuffer& operator=(const MappedBuffer&) = delete;
-    MappedBuffer(MappedBuffer&& other) noexcept;
-    MappedBuffer& operator=(MappedBuffer&& other) noexcept;
-    ~MappedBuffer() { free(); }
-
-    void   allocate(size_t size) override;
-    void   free() override;
-    void*  device() override;
-    void*  host() override;
-    size_t size() const override;
-    void   hostToDevice(cudaStream_t stream = nullptr) override;
-    void   deviceToHost(cudaStream_t stream = nullptr) override;
-
-private:
-    void*  host_;    // < 主机内存指针
-    void*  device_;  // < 设备内存指针
-    size_t size_;    // < 内存大小
-};
-
-/**
- * @brief Buffer 类型枚举，用于选择不同类型的 Buffer
- *
- */
-enum class BufferType {
-    Device,    // < 设备内存
-    Discrete,  // < 分离内存（主机和设备都有内存）
-    Unified,   // < 统一内存（设备和主机共享内存）
-    Mapped     // < 映射内存（用于NVIDIA集成设备）
-};
-
-/**
- * @brief Buffer 工厂类，根据类型创建不同的 Buffer
- *
- */
-class BufferFactory {
-public:
-    /**
-     * @brief 创建指定类型的 Buffer
-     *
-     * @param type 要创建的 Buffer 类型
-     * @return 指定类型的 Buffer 智能指针
-     */
-    static std::unique_ptr<BaseBuffer> createBuffer(BufferType type);
-};
-
-/**
- * @brief TensorInfo 结构体，表示张量的信息
- *
+ * @brief 张量元信息 + 关联缓冲区
  */
 struct TensorInfo {
-private:
-    nvinfer1::DataType dtype_;           // < 张量数据类型
-    size_t             bytes_;           // < 张量大小（字节数）
-
-public:
-    std::string                 name;    // < 张量名称
-    nvinfer1::Dims              shape;   // < 张量形状
-    bool                        input;   // < 是否为输入张量
-    std::unique_ptr<BaseBuffer> buffer;  // < 张量对应的内存
+    std::string    name;    // < 张量名
+    nvinfer1::Dims shape;  // < 形状
+    bool           input;  // < 是否为输入张量
 
     nvinfer1::DataType dtype() const { return dtype_; }
+    size_t bytes() const { return bytes_; }
 
-    /**
-     * @brief 构造函数，初始化张量信息
-     *
-     * @param name 张量名称
-     * @param shape 张量形状
-     * @param dtype 张量数据类型
-     * @param input 是否为输入张量
-     */
-    TensorInfo(const std::string name, const nvinfer1::Dims& shape, const nvinfer1::DataType dtype, const bool input, BufferType buffer_type)
-        : name(name), shape(shape), dtype_(dtype), input(input) {
-        buffer = BufferFactory::createBuffer(buffer_type);
+    Buffer& buffer() { return buffer_; }
+    const Buffer& buffer() const { return buffer_; }
+
+    TensorInfo(std::string tensor_name, const nvinfer1::Dims& dims,
+               nvinfer1::DataType dtype, bool is_input, MemoryType mem_type)
+        : name(std::move(tensor_name)), shape(dims), input(is_input),
+          dtype_(dtype), buffer_(Buffer(mem_type)) {
         update();
     }
 
-    /**
-     * @brief 更新张量的大小并分配内存
-     *
-     */
+    /// 形状变化后重算字节数并重新分配
     void update() {
-        bytes_ = std::accumulate(shape.d, shape.d + shape.nbDims, 1, std::multiplies<int>()) * dtype_to_bytes(dtype_);
-        buffer->allocate(bytes_);
+        bytes_ = std::accumulate(shape.d, shape.d + shape.nbDims, size_t{1},
+                                 std::multiplies<size_t>()) *
+                 dtypeBytes(dtype_);
+        buffer_.allocate(bytes_);
     }
 
 private:
-    /**
-     * @brief 将数据类型转换为字节数
-     *
-     * @param dtype 数据类型
-     * @return size_t 数据类型对应的字节数
-     */
-    size_t dtype_to_bytes(nvinfer1::DataType dtype) {
+    static size_t dtypeBytes(nvinfer1::DataType dtype) {
         switch (dtype) {
-            case nvinfer1::DataType::kINT64:
-                return 8U;
+            case nvinfer1::DataType::kINT64: return 8;
             case nvinfer1::DataType::kINT32:
-            case nvinfer1::DataType::kFLOAT:
-                return 4U;
-            case nvinfer1::DataType::kHALF:
-                return 2U;
+            case nvinfer1::DataType::kFLOAT: return 4;
+            case nvinfer1::DataType::kHALF:  return 2;
             case nvinfer1::DataType::kBOOL:
             case nvinfer1::DataType::kUINT8:
             case nvinfer1::DataType::kINT8:
-            case nvinfer1::DataType::kFP8:
-                return 1U;
-            default:
-                break;
+            case nvinfer1::DataType::kFP8:   return 1;
+            default:                         return 0;
         }
-        return 0;
     }
+
+    nvinfer1::DataType dtype_;
+    size_t bytes_ = 0;
+    Buffer buffer_;
 };
 
 }  // namespace trtdetr

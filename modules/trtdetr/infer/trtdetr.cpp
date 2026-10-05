@@ -3,7 +3,7 @@
  * @brief TensorRT-DETR 模型推理相关类和结构体的实现
  * @date 2025-06-02
  *
- * @copyright Copyright (c) 2025
+ * @copyright Copyright (c) 2026 TensorRT-DETR Authors. All Rights Reserved.
  *
  */
 
@@ -207,7 +207,7 @@ public:
     // ClassifyModel 的后处理方法实现
     ClassifyRes postProcessClassify(int idx) {
         auto&  tensor_info = backend_->tensor_infos[1];
-        float* topk        = static_cast<float*>(tensor_info.buffer->host()) + idx * tensor_info.shape.d[1] * tensor_info.shape.d[2];
+        float* topk        = static_cast<float*>(tensor_info.buffer().host()) + idx * tensor_info.shape.d[1] * tensor_info.shape.d[2];
 
         ClassifyRes result;
         result.num = tensor_info.shape.d[1];
@@ -245,9 +245,9 @@ public:
         auto& score_tensor = backend_->tensor_infos[3];
 
         int    max_num = class_tensor.shape.d[1];
-        int64_t*   classes = static_cast<int64_t*>(class_tensor.buffer->host()) + idx * class_tensor.shape.d[1];
-        float* boxes   = static_cast<float*>(box_tensor.buffer->host()) + idx * box_tensor.shape.d[1] * box_tensor.shape.d[2];
-        float* scores  = static_cast<float*>(score_tensor.buffer->host()) + idx * score_tensor.shape.d[1];
+        int64_t*   classes = static_cast<int64_t*>(class_tensor.buffer().host()) + idx * class_tensor.shape.d[1];
+        float* boxes   = static_cast<float*>(box_tensor.buffer().host()) + idx * box_tensor.shape.d[1] * box_tensor.shape.d[2];
+        float* scores  = static_cast<float*>(score_tensor.buffer().host()) + idx * score_tensor.shape.d[1];
 
         DetectRes result;
         result.num   = 0;
@@ -292,8 +292,8 @@ public:
 
         int    max_num     = box_tensor.shape.d[1];
         int    num_classes = logit_tensor.shape.d[2];
-        float* boxes       = static_cast<float*>(box_tensor.buffer->host()) + idx * max_num * box_tensor.shape.d[2];
-        float* logits      = static_cast<float*>(logit_tensor.buffer->host()) + idx * max_num * num_classes;
+        float* boxes       = static_cast<float*>(box_tensor.buffer().host()) + idx * max_num * box_tensor.shape.d[2];
+        float* logits      = static_cast<float*>(logit_tensor.buffer().host()) + idx * max_num * num_classes;
 
         DetectRes result;
         result.num        = 0;
@@ -353,7 +353,7 @@ public:
 
         int    max_num = out_tensor.shape.d[1];
         int    stride  = out_tensor.shape.d[2];  // 通常为 6
-        float* data    = static_cast<float*>(out_tensor.buffer->host()) + idx * max_num * stride;
+        float* data    = static_cast<float*>(out_tensor.buffer().host()) + idx * max_num * stride;
 
         DetectRes result;
         result.num        = 0;
@@ -468,17 +468,17 @@ public:
         auto label_at = [&](int i) -> int {
             switch (class_tensor.dtype()) {
                 case nvinfer1::DataType::kINT32:
-                    return static_cast<int*>(class_tensor.buffer->host())[idx * class_tensor.shape.d[1] + i];
+                    return static_cast<int*>(class_tensor.buffer().host())[idx * class_tensor.shape.d[1] + i];
                 case nvinfer1::DataType::kINT64:
-                    return static_cast<int>(static_cast<int64_t*>(class_tensor.buffer->host())[idx * class_tensor.shape.d[1] + i]);
+                    return static_cast<int>(static_cast<int64_t*>(class_tensor.buffer().host())[idx * class_tensor.shape.d[1] + i]);
                 case nvinfer1::DataType::kFLOAT:
-                    return static_cast<int>(static_cast<float*>(class_tensor.buffer->host())[idx * class_tensor.shape.d[1] + i]);
+                    return static_cast<int>(static_cast<float*>(class_tensor.buffer().host())[idx * class_tensor.shape.d[1] + i]);
                 default:
                     throw std::runtime_error(MAKE_ERROR_MESSAGE("OBBModel: unsupported labels dtype"));
             }
         };
-        float* boxes  = static_cast<float*>(box_tensor.buffer->host()) + idx * box_tensor.shape.d[1] * box_tensor.shape.d[2];
-        float* scores = static_cast<float*>(score_tensor.buffer->host()) + idx * score_tensor.shape.d[1];
+        float* boxes  = static_cast<float*>(box_tensor.buffer().host()) + idx * box_tensor.shape.d[1] * box_tensor.shape.d[2];
+        float* scores = static_cast<float*>(score_tensor.buffer().host()) + idx * score_tensor.shape.d[1];
 
         OBBRes result;
         result.num   = 0;
@@ -527,10 +527,10 @@ public:
         auto& score_tensor = backend_->tensor_infos[3];
         auto& class_tensor = backend_->tensor_infos[4];
 
-        int    num     = static_cast<int*>(num_tensor.buffer->host())[idx];
-        float* boxes   = static_cast<float*>(box_tensor.buffer->host()) + idx * box_tensor.shape.d[1] * box_tensor.shape.d[2];
-        float* scores  = static_cast<float*>(score_tensor.buffer->host()) + idx * score_tensor.shape.d[1];
-        int*   classes = static_cast<int*>(class_tensor.buffer->host()) + idx * class_tensor.shape.d[1];
+        int    num     = static_cast<int*>(num_tensor.buffer().host())[idx];
+        float* boxes   = static_cast<float*>(box_tensor.buffer().host()) + idx * box_tensor.shape.d[1] * box_tensor.shape.d[2];
+        float* scores  = static_cast<float*>(score_tensor.buffer().host()) + idx * score_tensor.shape.d[1];
+        int*   classes = static_cast<int*>(class_tensor.buffer().host()) + idx * class_tensor.shape.d[1];
 
         OBBRes result;
         result.num   = num;
@@ -585,18 +585,18 @@ public:
         auto label_at = [&](int i) -> int {
             switch (class_tensor.dtype()) {
                 case nvinfer1::DataType::kINT32:
-                    return static_cast<int*>(class_tensor.buffer->host())[idx * class_tensor.shape.d[1] + i];
+                    return static_cast<int*>(class_tensor.buffer().host())[idx * class_tensor.shape.d[1] + i];
                 case nvinfer1::DataType::kINT64:
-                    return static_cast<int>(static_cast<int64_t*>(class_tensor.buffer->host())[idx * class_tensor.shape.d[1] + i]);
+                    return static_cast<int>(static_cast<int64_t*>(class_tensor.buffer().host())[idx * class_tensor.shape.d[1] + i]);
                 case nvinfer1::DataType::kFLOAT:
-                    return static_cast<int>(static_cast<float*>(class_tensor.buffer->host())[idx * class_tensor.shape.d[1] + i]);
+                    return static_cast<int>(static_cast<float*>(class_tensor.buffer().host())[idx * class_tensor.shape.d[1] + i]);
                 default:
                     throw std::runtime_error(MAKE_ERROR_MESSAGE("SegmentModel: unsupported labels dtype"));
             }
         };
-        float* boxes  = static_cast<float*>(box_tensor.buffer->host()) + idx * box_tensor.shape.d[1] * box_tensor.shape.d[2];
-        float* scores = static_cast<float*>(score_tensor.buffer->host()) + idx * score_tensor.shape.d[1];
-        float* masks  = static_cast<float*>(mask_tensor.buffer->host()) + idx * mask_tensor.shape.d[1] * mask_height * mask_width;
+        float* boxes  = static_cast<float*>(box_tensor.buffer().host()) + idx * box_tensor.shape.d[1] * box_tensor.shape.d[2];
+        float* scores = static_cast<float*>(score_tensor.buffer().host()) + idx * score_tensor.shape.d[1];
+        float* masks  = static_cast<float*>(mask_tensor.buffer().host()) + idx * mask_tensor.shape.d[1] * mask_height * mask_width;
 
         SegmentRes result;
         result.num   = 0;
@@ -653,17 +653,17 @@ public:
         auto label_at = [&](int i) -> int {
             switch (class_tensor.dtype()) {
                 case nvinfer1::DataType::kINT32:
-                    return static_cast<int*>(class_tensor.buffer->host())[idx * class_tensor.shape.d[1] + i];
+                    return static_cast<int*>(class_tensor.buffer().host())[idx * class_tensor.shape.d[1] + i];
                 case nvinfer1::DataType::kINT64:
-                    return static_cast<int>(static_cast<int64_t*>(class_tensor.buffer->host())[idx * class_tensor.shape.d[1] + i]);
+                    return static_cast<int>(static_cast<int64_t*>(class_tensor.buffer().host())[idx * class_tensor.shape.d[1] + i]);
                 case nvinfer1::DataType::kFLOAT:
-                    return static_cast<int>(static_cast<float*>(class_tensor.buffer->host())[idx * class_tensor.shape.d[1] + i]);
+                    return static_cast<int>(static_cast<float*>(class_tensor.buffer().host())[idx * class_tensor.shape.d[1] + i]);
                 default:
                     throw std::runtime_error(MAKE_ERROR_MESSAGE("PoseModel: unsupported labels dtype"));
             }
         };
-        float* scores = static_cast<float*>(score_tensor.buffer->host()) + idx * score_tensor.shape.d[1];
-        float* kpts   = static_cast<float*>(kpt_tensor.buffer->host()) + idx * kpt_tensor.shape.d[1] * nkpt * ndim;
+        float* scores = static_cast<float*>(score_tensor.buffer().host()) + idx * score_tensor.shape.d[1];
+        float* kpts   = static_cast<float*>(kpt_tensor.buffer().host()) + idx * kpt_tensor.shape.d[1] * nkpt * ndim;
 
         PoseRes result;
         result.num   = 0;

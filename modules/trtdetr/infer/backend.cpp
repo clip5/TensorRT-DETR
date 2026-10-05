@@ -1,434 +1,332 @@
 /**
  * @file backend.cpp
  * @brief TensorRT 推理后端实现
- * @date 2025-01-15
+ * @date 2026-10-05
  *
+ * @copyright Copyright (c) 2026 TensorRT-DETR Authors. All Rights Reserved.
  */
 
 #include <algorithm>
 #include <cstring>
+#include <stdexcept>
 
 #include "backend.hpp"
 
 namespace trtdetr {
 
-TrtBackend::TrtBackend(const std::string& trt_engine_file, const InferConfig& infer_config) : infer_config(infer_config) {
-    cudaSetDevice(infer_config.device_id);  // < 设置设备
-    CHECK(cudaStreamCreate(&stream));       // < 创建 stream
+TrtBackend::TrtBackend(const std::string& trt_engine_file, const InferConfig& infer_config)
+    : infer_config(infer_config) {
+    checkCuda(cudaSetDevice(infer_config.device_id), "cudaSetDevice");
+    checkCuda(cudaStreamCreate(&stream), "cudaStreamCreate");
 
-    // 是否支持 Zero Copy
     zero_copy_ = SupportsIntegratedZeroCopy(infer_config.device_id);
 
-    // 创建 TRTManager 实例
+    // staging 缓冲策略：统一内存 > 集成显卡映射内存 > 锁页内存
+    staging_type_ = infer_config.enable_managed_memory ? MemoryType::Managed
+                    : (zero_copy_ ? MemoryType::Mapped : MemoryType::Pinned);
+
+    std::string engine_blob;
+    ReadBinaryFromFile(trt_engine_file, &engine_blob);
+
     manager_ = std::make_unique<TRTManager>();
+    manager_->initialize(engine_blob.data(), engine_blob.size());
 
-    // 获取 Engine Buffer
-    std::string engine_buffer;
-    ReadBinaryFromFile(trt_engine_file, &engine_buffer);
+    queryTensors();
+    setupBuffers();
 
-    // 调用 initialize 方法进行初始化
-    manager_->initialize(engine_buffer.data(), engine_buffer.size());
-
-    // 获取 TensorInfo
-    getTensorInfo();
-
-    // 初始化相关变量
-    initialize();
-
-    // 捕获 Cuda Graph，当模型是静态时
-    if (!dynamic) captureCudaGraph();
+    if (!dynamic) captureGraph();
 }
 
 std::unique_ptr<TrtBackend> TrtBackend::clone() {
-    auto clone_backend          = std::make_unique<TrtBackend>();
-    clone_backend->infer_config = infer_config;
+    auto dup          = std::make_unique<TrtBackend>();
+    dup->infer_config = infer_config;
 
-    cudaSetDevice(infer_config.device_id);            // < 设置设备
-    CHECK(cudaStreamCreate(&clone_backend->stream));  // < 创建 stream
+    checkCuda(cudaSetDevice(infer_config.device_id), "cudaSetDevice");
+    checkCuda(cudaStreamCreate(&dup->stream), "cudaStreamCreate");
 
-    // 是否支持 Zero Copy
-    clone_backend->zero_copy_ = zero_copy_;
+    dup->zero_copy_    = zero_copy_;
+    dup->staging_type_ = staging_type_;
 
-    clone_backend->manager_ = manager_->clone();
+    dup->manager_ = manager_->clone();
 
-    // 获取 TensorInfo
-    clone_backend->getTensorInfo();
+    dup->queryTensors();
+    dup->setupBuffers();
 
-    // 初始化相关变量
-    clone_backend->initialize();
-
-    // 捕获 Cuda Graph，当模型是静态时
-    if (!clone_backend->dynamic) clone_backend->captureCudaGraph();
-
-    return clone_backend;
+    if (!dup->dynamic) dup->captureGraph();
+    return dup;
 }
 
 TrtBackend::~TrtBackend() {
-    std::vector<TensorInfo>().swap(tensor_infos);
-    std::vector<Transform>().swap(transforms);
-    if (!dynamic) cuda_graph_.destroy();
-    CHECK(cudaStreamDestroy(stream));
+    if (stream) checkCuda(cudaStreamDestroy(stream), "cudaStreamDestroy");
 }
 
-void TrtBackend::getTensorInfo() {
-    std::vector<TensorInfo>().swap(tensor_infos);
-    buffer_type_     = infer_config.enable_managed_memory ? BufferType::Unified : (zero_copy_ ? BufferType::Mapped : BufferType::Discrete);
-    auto num_tensors = manager_->getNbIOTensors();
-    for (auto i = 0; i < num_tensors; ++i) {
-        std::string name  = std::string(manager_->getIOTensorName(i));
-        auto        shape = manager_->getTensorShape(name.c_str());
-        auto        dtype = manager_->getTensorDataType(name.c_str());
-        bool        input = (manager_->getTensorIOMode(name.c_str()) == nvinfer1::TensorIOMode::kINPUT);
+void TrtBackend::queryTensors() {
+    tensor_infos.clear();
+    dynamic = false;
 
-        if (input) {
-            dynamic = std::any_of(shape.d, shape.d + shape.nbDims, [](int val) { return val == -1; });
+    const int count = manager_->getNbIOTensors();
+    for (int i = 0; i < count; ++i) {
+        const std::string name = manager_->getIOTensorName(i);
+        nvinfer1::Dims shape = manager_->getTensorShape(name.c_str());
+        const nvinfer1::DataType dtype = manager_->getTensorDataType(name.c_str());
+        const bool is_input =
+            manager_->getTensorIOMode(name.c_str()) == nvinfer1::TensorIOMode::kINPUT;
+
+        if (is_input) {
+            // 任一维为 -1 即动态引擎，取 profile 的 MIN/MAX 作为运行范围
+            dynamic = std::any_of(shape.d, shape.d + shape.nbDims,
+                                  [](int v) { return v == -1; });
             if (dynamic) {
-                shape     = manager_->getProfileShape(name.c_str(), 0, nvinfer1::OptProfileSelector::kMIN);
-                min_shape = make_int4(shape.d[0], shape.d[1], shape.d[2], shape.d[3]);
-                shape     = manager_->getProfileShape(name.c_str(), 0, nvinfer1::OptProfileSelector::kMAX);
-                // < 打印接受范围
+                const nvinfer1::Dims min_dims =
+                    manager_->getProfileShape(name.c_str(), 0, nvinfer1::OptProfileSelector::kMIN);
+                min_shape = make_int4(min_dims.d[0], min_dims.d[1], min_dims.d[2], min_dims.d[3]);
+                shape = manager_->getProfileShape(name.c_str(), 0, nvinfer1::OptProfileSelector::kMAX);
             }
             max_shape = make_int4(shape.d[0], shape.d[1], shape.d[2], shape.d[3]);
-        } else if (!input && dynamic) {
+        } else if (dynamic) {
+            // 输出张量的 batch 维随输入变化，先按 MAX 预分配
             shape.d[0] = max_shape.x;
         }
-        tensor_infos.emplace_back(name, shape, dtype, input, input ? BufferType::Device : buffer_type_);
+
+        // 输入用 Device 显存（数据由 kernel 写入）；输出按 staging 策略
+        tensor_infos.emplace_back(name, shape, dtype, is_input,
+                                  is_input ? MemoryType::Device : staging_type_);
     }
 }
 
-void TrtBackend::initialize() {
-    // 清空并释放transforms和image_buffers_中的资源
-    std::vector<Transform>().swap(transforms);
-    inputs_buffer_ = BufferFactory::createBuffer(buffer_type_);
-
-    infer_size_ = max_shape.y * max_shape.w * max_shape.z;
+void TrtBackend::setupBuffers() {
+    transforms.clear();
+    plane_floats_ = max_shape.y * max_shape.z * max_shape.w;
 
     if (infer_config.input_shape.has_value()) {
-        input_size_ = max_shape.y * infer_config.input_shape->y * infer_config.input_shape->x;
-        transforms.emplace_back(Transform());
-        transforms.front().update(
-            infer_config.input_shape->y,
-            infer_config.input_shape->x,
-            max_shape.w,
-            max_shape.z);
-        inputs_buffer_->allocate(max_shape.x * input_size_);  // < 按最大情况分配空间
+        // 用户固定了输入分辨率：所有图像同尺寸，单张字节数固定
+        fixed_input_bytes_ =
+            static_cast<size_t>(max_shape.y) * infer_config.input_shape->y * infer_config.input_shape->x;
+        transforms.emplace_back();
+        transforms.front().update(infer_config.input_shape->y, infer_config.input_shape->x,
+                                  max_shape.w, max_shape.z);
+        staging_.allocate(max_shape.x * fixed_input_bytes_);
     } else {
-        // 输入尺寸不固定时
-        transforms.resize(max_shape.x, Transform());
-        if (!dynamic) inputs_buffer_->allocate(max_shape.x * infer_size_);
+        // 输入分辨率可变：每个批次位一个 Transform；动态引擎按需分配 staging
+        transforms.resize(max_shape.x);
+        if (!dynamic) staging_.allocate(max_shape.x * static_cast<size_t>(max_shape.y) *
+                                        max_shape.w * max_shape.z);
     }
 }
 
-void TrtBackend::captureCudaGraph() {
-    // Step 1: Pre-inference execution before graph capture
-    {
-        for (auto& tensor_info : tensor_infos) {
-            manager_->setTensorAddress(tensor_info.name.c_str(), tensor_info.buffer->device());
-        }
-
-        if (!manager_->enqueueV3(stream)) {
-            throw std::runtime_error("captureCudaGraph: EnqueueV3 failed before graph creation.");
-        }
-        CHECK(cudaStreamSynchronize(stream));
+void TrtBackend::captureGraph() {
+    // TRT 首次执行会触发内部资源的惰性初始化，必须先跑一遍再开始录图，
+    // 否则这些初始化操作会被一并捕获进图中
+    for (auto& info : tensor_infos) {
+        manager_->setTensorAddress(info.name.c_str(), info.buffer().device());
     }
-
-    // Lambda: Calculate input size and device pointers
-    auto calculate_input_size_and_device = [&](int idx, int input_width, int input_height) {
-        size_t input_size   = input_height * input_width * max_shape.y;
-        void*  input_device = static_cast<uint8_t*>(inputs_buffer_->device()) + idx * input_size;
-        void*  infer_device = static_cast<float*>(tensor_infos.front().buffer->device()) + idx * infer_size_;
-        return std::make_pair(input_device, infer_device);
-    };
-
-    // Lambda: Perform LetterBox operation
-    auto letterbox = [&](bool multi, int input_width, int input_height) {
-        if (multi) {
-            // Multi-instance LetterBox
-            cudaMultiLetterbox(
-                inputs_buffer_->device(),
-                input_width,
-                input_height,
-                input_width * max_shape.y,
-                tensor_infos.front().buffer->device(),
-                max_shape.w,
-                max_shape.z,
-                transforms.front().meta,
-                infer_config.config,
-                max_shape.x,
-                stream);
-        } else {
-            // Single-instance LetterBox
-            for (int idx = 0; idx < max_shape.x; ++idx) {
-                auto [input_device, infer_device] = calculate_input_size_and_device(idx, input_width, input_height);
-                cudaLetterbox(
-                    input_device,
-                    input_width,
-                    input_height,
-                    input_width * max_shape.y,
-                    infer_device,
-                    max_shape.w,
-                    max_shape.z,
-                    transforms[idx].meta,
-                    infer_config.config,
-                    stream);
-            }
-        }
-    };
-
-    // Step 2: Begin CUDA Graph Capture
-    cuda_graph_.beginCapture(stream);
-
-    // Step 3: Perform memory transfer and LetterBox based on configuration
-    if (infer_config.cuda_mem) {
-        int input_width  = infer_config.input_shape ? infer_config.input_shape->y : max_shape.w;
-        int input_height = infer_config.input_shape ? infer_config.input_shape->x : max_shape.z;
-        letterbox(false, input_width, input_height);
-    } else {
-        inputs_buffer_->hostToDevice(stream);
-
-        int input_width  = infer_config.input_shape ? infer_config.input_shape->y : max_shape.w;
-        int input_height = infer_config.input_shape ? infer_config.input_shape->x : max_shape.z;
-        letterbox(infer_config.input_shape.has_value(), input_width, input_height);
-    }
-
-    // Step 4: Enqueue inference
     if (!manager_->enqueueV3(stream)) {
-        throw std::runtime_error("captureCudaGraph: EnqueueV3 failed when graph creation.");
+        throw std::runtime_error("captureGraph: warmup enqueue failed");
     }
+    checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize(warmup)");
 
-    // Step 5: Copy output tensors to host if required
-    for (auto& tensor_info : tensor_infos) {
-        if (!tensor_info.input) {
-            tensor_info.buffer->deviceToHost(stream);
+    const bool fixed_shape = infer_config.input_shape.has_value();
+    const int src_w = fixed_shape ? infer_config.input_shape->y : max_shape.w;
+    const int src_h = fixed_shape ? infer_config.input_shape->x : max_shape.z;
+
+    // 录制一次完整流水线：上传 -> letterbox -> 推理 -> 回传，
+    // 之后每帧推理只需改节点参数再重放整张图
+    graph_.beginCapture(stream);
+
+    // 上传段：Pinned 策略下产生真实的 memcpy 节点，Managed/Mapped 为空操作
+    staging_.hostToDevice(stream);
+
+    // 预处理段：固定分辨率走批量 kernel（单节点），否则逐张录一个 kernel 节点
+    if (fixed_shape && !infer_config.cuda_mem) {
+        cudaMultiLetterbox(staging_.device(), src_w, src_h, static_cast<size_t>(src_w) * max_shape.y,
+                           tensor_infos.front().buffer().device(), max_shape.w, max_shape.z,
+                           transforms.front().meta, infer_config.config, max_shape.x, stream);
+    } else {
+        for (int idx = 0; idx < max_shape.x; ++idx) {
+            const void* src_ptr = infer_config.cuda_mem
+                                      ? nullptr  // cuda_mem 时源指针留待每帧更新
+                                      : static_cast<const uint8_t*>(staging_.device()) +
+                                            idx * fixed_input_bytes_;
+            letterboxOne(src_ptr, src_w, src_h, static_cast<size_t>(src_w) * max_shape.y,
+                         idx, transforms.front(), stream);
         }
     }
 
-    // Step 6: End CUDA Graph Capture
-    cuda_graph_.endCapture(stream);
-
-    // Step 7: Initialize CUDA Graph Nodes
-    // 如果输入形状存在且不在CUDA内存中，则不需要调用initializeNodes
-    if (!(infer_config.input_shape.has_value() && !infer_config.cuda_mem)) {
-        int num_nodes = max_shape.x + (infer_config.cuda_mem ? 0 : 1);  // 如果 buffer_type 不是 Dis 也不需要 + 1
-        cuda_graph_.initializeNodes(num_nodes);
+    // 推理段
+    if (!manager_->enqueueV3(stream)) {
+        throw std::runtime_error("captureGraph: enqueue failed");
     }
+
+    // 回传段：所有输出张量拷回主机
+    for (auto& info : tensor_infos) {
+        if (!info.input) info.buffer().deviceToHost(stream);
+    }
+
+    graph_.endCapture(stream);
+
+    // 只有每帧会变化的节点才需要缓存句柄：
+    // - cuda_mem：kernel 的源指针逐帧不同
+    // - 可变分辨率：memcpy 尺寸与 kernel 参数逐帧不同
+    const bool params_vary = infer_config.cuda_mem || !fixed_shape;
+    if (params_vary) graph_.initializeNodes();
 }
 
-void TrtBackend::staticInfer(const std::vector<Image>& inputs) {
-    auto num = inputs.size();
-
-    // 1. 判断输入是否合法，尽早返回
+void TrtBackend::inferWithGraph(const std::vector<Image>& inputs) {
+    const int num = static_cast<int>(inputs.size());
     if (num < 1 || num > max_shape.x) {
         throw std::invalid_argument("Number of inputs out of range");
     }
 
-    if (infer_config.input_shape.has_value()) {
-        if (infer_config.cuda_mem) {
-            for (int idx = 0; idx < num; ++idx) {
-                // 计算 infer_device_ptr，避免重复计算
-                auto infer_device_ptr = static_cast<float*>(tensor_infos.front().buffer->device()) + idx * infer_size_;
+    const bool fixed_shape = infer_config.input_shape.has_value();
 
-                void* kernelParams[] = {
-                    (void*)&inputs[idx].ptr,
-                    (void*)&inputs[idx].width,
-                    (void*)&inputs[idx].height,
-                    (void*)&inputs[idx].pitch,
-                    (void*)&infer_device_ptr,
-                    (void*)&max_shape.w,
-                    (void*)&max_shape.z,
-                    (void*)&transforms.front().meta,
-                    (void*)&infer_config.config};
-
-                // 更新 kernel 参数
-                cuda_graph_.updateKernelNodeParams(idx, kernelParams);
-            }
-        } else {
-            for (auto idx = 0; idx < num; ++idx) {
-                std::memcpy(static_cast<uint8_t*>(inputs_buffer_->host()) + idx * input_size_, inputs[idx].ptr, input_size_);
-            }
+    if (fixed_shape && !infer_config.cuda_mem) {
+        // 同尺寸图像：打包 ->（图内）拷贝 ->（图内）批量 letterbox，节点参数不变
+        const size_t row_bytes = static_cast<size_t>(infer_config.input_shape->y) * max_shape.y;
+        for (int idx = 0; idx < num; ++idx) {
+            std::memcpy(static_cast<uint8_t*>(staging_.host()) + idx * fixed_input_bytes_,
+                        inputs[idx].ptr, row_bytes * inputs[idx].height);
+        }
+    } else if (infer_config.cuda_mem) {
+        // 显存输入：逐张更新 letterbox kernel 的源指针参数
+        for (int idx = 0; idx < num; ++idx) {
+            transforms.front().update(inputs[idx].width, inputs[idx].height, max_shape.w, max_shape.z);
+            float* dst = static_cast<float*>(tensor_infos.front().buffer().device()) + idx * plane_floats_;
+            // cudaGraphExecKernelNodeSetParams 要求参数地址可写，Image 字段为 const，拷贝到局部变量
+            const void* src_ptr = inputs[idx].ptr;
+            int src_w = inputs[idx].width;
+            int src_h = inputs[idx].height;
+            size_t src_pitch = inputs[idx].pitch;
+            int dst_w = max_shape.w;
+            int dst_h = max_shape.z;
+            int4 meta = transforms.front().meta;
+            ProcessConfig cfg = infer_config.config;
+            void* kernelParams[] = {
+                const_cast<void**>(&src_ptr), &src_w, &src_h, &src_pitch, &dst,
+                &dst_w, &dst_h, &meta, &cfg};
+            graph_.updateKernelNodeParams(idx, kernelParams);
         }
     } else {
-        if (!infer_config.cuda_mem) {
-            int              total_size = 0;
-            std::vector<int> input_sizes(num);
+        // 可变分辨率 CPU 输入：紧凑打包，更新 memcpy 节点与各 kernel 节点参数
+        const std::vector<int> row_bytes = packImages(inputs);
 
-            // 计算输入大小，并累加总大小
-            for (int idx = 0; idx < num; ++idx) {
-                input_sizes[idx]  = inputs[idx].height * inputs[idx].pitch;
-                total_size       += input_sizes[idx];
-            }
-
-            // 在主机内存中分配空间并拷贝数据
-            inputs_buffer_->allocate(total_size);
-            uint8_t* input_ptr = static_cast<uint8_t*>(inputs_buffer_->host());
-
-            for (int idx = 0; idx < num; ++idx) {
-                std::memcpy(input_ptr, inputs[idx].ptr, input_sizes[idx]);
-                input_ptr += input_sizes[idx];
-            }
-
-            // 更新 Memcpy 节点
-            if (buffer_type_ == BufferType::Discrete) {
-                cuda_graph_.updateMemcpyNodeParams(0, inputs_buffer_->host(), inputs_buffer_->device(), total_size);
-            }
+        if (staging_type_ == MemoryType::Pinned) {
+            size_t packed = 0;
+            for (int idx = 0; idx < num; ++idx) packed += static_cast<size_t>(row_bytes[idx]) * inputs[idx].height;
+            graph_.updateMemcpyNodeParams(0, staging_.host(), staging_.device(), packed);
         }
 
-        // 更新 kernel 节点
-        uint8_t* input_ptr = !infer_config.cuda_mem ? static_cast<uint8_t*>(inputs_buffer_->device()) : nullptr;
+        uint8_t* dev_base = static_cast<uint8_t*>(staging_.device());
         for (int idx = 0; idx < num; ++idx) {
             transforms[idx].update(inputs[idx].width, inputs[idx].height, max_shape.w, max_shape.z);
-            // 计算 infer_device_ptr，避免重复计算
-            auto infer_device_ptr = static_cast<float*>(tensor_infos.front().buffer->device()) + idx * infer_size_;
+            float* dst = static_cast<float*>(tensor_infos.front().buffer().device()) + idx * plane_floats_;
+            void* src = dev_base;
+            dev_base += static_cast<size_t>(row_bytes[idx]) * inputs[idx].height;
+
+            // kernelParams 指向的地址需可写，Image 字段为 const，拷贝到局部变量
+            int src_w = inputs[idx].width;
+            int src_h = inputs[idx].height;
+            size_t src_pitch = inputs[idx].pitch;
+            int dst_w = max_shape.w;
+            int dst_h = max_shape.z;
+            int4 meta = transforms[idx].meta;
+            ProcessConfig cfg = infer_config.config;
 
             void* kernelParams[] = {
-                infer_config.cuda_mem ? (void*)&inputs[idx].ptr : (void*)&input_ptr,
-                (void*)&inputs[idx].width,
-                (void*)&inputs[idx].height,
-                (void*)&inputs[idx].pitch,
-                (void*)&infer_device_ptr,
-                (void*)&max_shape.w,
-                (void*)&max_shape.z,
-                (void*)&transforms[idx].meta,
-                (void*)&infer_config.config};
-
-            // 判断 idx 更新 kernel 参数
-            int node_idx = (infer_config.cuda_mem || buffer_type_ != BufferType::Discrete) ? idx : idx + 1;
-            cuda_graph_.updateKernelNodeParams(node_idx, kernelParams);
-
-            // 更新 input_ptr 仅在 cuda_mem 为 false 时
-            if (!infer_config.cuda_mem) {
-                input_ptr += inputs[idx].height * inputs[idx].pitch;
-            }
+                &src, &src_w, &src_h, &src_pitch, &dst, &dst_w, &dst_h, &meta, &cfg};
+            graph_.updateKernelNodeParams(idx + 1, kernelParams);  // +1 跳过 memcpy 节点
         }
     }
 
-    // Launch the CUDA graph
-    cuda_graph_.launch(stream);
+    graph_.launch(stream);
+    checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize(infer)");
 }
 
-void TrtBackend::dynamicInfer(const std::vector<Image>& inputs) {
-    auto num = inputs.size();
-
-    // 1. 判断输入是否合法，尽早返回
+void TrtBackend::inferDirect(const std::vector<Image>& inputs) {
+    const int num = static_cast<int>(inputs.size());
     if (num < min_shape.x || num > max_shape.x) {
         throw std::invalid_argument("Number of inputs out of range");
     }
 
-    // 更新 tensor_info 的 shape 和设备地址
-    for (auto& tensor_info : tensor_infos) {
-        tensor_info.shape.d[0] = num;
-        tensor_info.update();
-        manager_->setTensorAddress(tensor_info.name.c_str(), tensor_info.buffer->device());
-        if (tensor_info.input) {
-            manager_->setInputShape(tensor_info.name.c_str(), tensor_info.shape);
-        }
+    // 更新各张量 batch 维并重新设定 shape / 地址
+    for (auto& info : tensor_infos) {
+        info.shape.d[0] = num;
+        info.update();
+        manager_->setTensorAddress(info.name.c_str(), info.buffer().device());
+        if (info.input) manager_->setInputShape(info.name.c_str(), info.shape);
     }
 
-    if (infer_config.input_shape.has_value()) {
-        // 2. 处理静态输入形状
-        if (!infer_config.cuda_mem) {
-            for (int idx = 0; idx < num; ++idx) {
-                std::memcpy(static_cast<uint8_t*>(inputs_buffer_->host()) + idx * input_size_, inputs[idx].ptr, input_size_);
-            }
-            inputs_buffer_->hostToDevice(stream);
-        }
+    const bool fixed_shape = infer_config.input_shape.has_value();
 
+    if (fixed_shape && !infer_config.cuda_mem) {
+        const size_t row_bytes = static_cast<size_t>(infer_config.input_shape->y) * max_shape.y;
         for (int idx = 0; idx < num; ++idx) {
-            cudaLetterbox(
-                infer_config.cuda_mem ? inputs[idx].ptr : static_cast<uint8_t*>(inputs_buffer_->device()) + idx * input_size_,
-                inputs[idx].width,
-                inputs[idx].height,
-                inputs[idx].pitch,
-                static_cast<float*>(tensor_infos.front().buffer->device()) + idx * infer_size_,
-                max_shape.w,
-                max_shape.z,
-                transforms.front().meta,
-                infer_config.config,
-                stream);
+            std::memcpy(static_cast<uint8_t*>(staging_.host()) + idx * fixed_input_bytes_,
+                        inputs[idx].ptr, row_bytes * inputs[idx].height);
+        }
+        staging_.hostToDevice(stream);
+        for (int idx = 0; idx < num; ++idx) {
+            letterboxOne(static_cast<const uint8_t*>(staging_.device()) + idx * fixed_input_bytes_,
+                         infer_config.input_shape->y, infer_config.input_shape->x,
+                         row_bytes, idx, transforms.front(), stream);
+        }
+    } else if (!infer_config.cuda_mem) {
+        const std::vector<int> row_bytes = packImages(inputs);
+        staging_.hostToDevice(stream);
+        uint8_t* dev_base = static_cast<uint8_t*>(staging_.device());
+        for (int idx = 0; idx < num; ++idx) {
+            letterboxOne(dev_base, inputs[idx].width, inputs[idx].height, inputs[idx].pitch,
+                         idx, transforms[idx], stream);
+            dev_base += static_cast<size_t>(row_bytes[idx]) * inputs[idx].height;
         }
     } else {
-        int              total_size = 0;
-        std::vector<int> input_sizes(num);
-
-        // 计算输入大小，并累加总大小
         for (int idx = 0; idx < num; ++idx) {
-            input_sizes[idx]  = inputs[idx].height * inputs[idx].pitch;
-            total_size       += input_sizes[idx];
-            transforms[idx].update(inputs[idx].width, inputs[idx].height, max_shape.w, max_shape.z);
-        }
-
-        // 在主机内存或设备内存中分配空间
-        if (!infer_config.cuda_mem) {
-            // 在主机内存中分配空间并拷贝数据
-            inputs_buffer_->allocate(total_size);
-            uint8_t* input_host = static_cast<uint8_t*>(inputs_buffer_->host());
-
-            // 拷贝输入数据到主机内存
-            for (int idx = 0; idx < num; ++idx) {
-                std::memcpy(input_host, inputs[idx].ptr, input_sizes[idx]);
-                input_host += input_sizes[idx];
-            }
-
-            // 拷贝到设备内存
-            inputs_buffer_->hostToDevice(stream);
-
-            // 在设备内存中进行 LetterBox 操作
-            uint8_t* input_device = static_cast<uint8_t*>(inputs_buffer_->device());
-            for (int idx = 0; idx < num; ++idx) {
-                cudaLetterbox(
-                    input_device,
-                    inputs[idx].width,
-                    inputs[idx].height,
-                    inputs[idx].pitch,
-                    static_cast<float*>(tensor_infos.front().buffer->device()) + idx * infer_size_,
-                    max_shape.w,
-                    max_shape.z,
-                    transforms[idx].meta,
-                    infer_config.config,
-                    stream);
-                input_device += input_sizes[idx];
-            }
-        } else {
-            // 直接在设备内存上进行 LetterBox 操作
-            for (int idx = 0; idx < num; ++idx) {
-                cudaLetterbox(
-                    inputs[idx].ptr,
-                    inputs[idx].width,
-                    inputs[idx].height,
-                    inputs[idx].pitch,
-                    static_cast<float*>(tensor_infos.front().buffer->device()) + idx * infer_size_,
-                    max_shape.w,
-                    max_shape.z,
-                    transforms[idx].meta,
-                    infer_config.config,
-                    stream);
-            }
+            letterboxOne(inputs[idx].ptr, inputs[idx].width, inputs[idx].height, inputs[idx].pitch,
+                         idx, transforms.front(), stream);
         }
     }
 
-    // 推理
     if (!manager_->enqueueV3(stream)) {
-        throw std::runtime_error("Infer Error.");
+        throw std::runtime_error("inferDirect: enqueue failed");
     }
 
-    // 数据拷贝从设备到主机
-    for (auto& tensor_info : tensor_infos) {
-        if (!tensor_info.input) {
-            tensor_info.buffer->deviceToHost(stream);
-        }
+    for (auto& info : tensor_infos) {
+        if (!info.input) info.buffer().deviceToHost(stream);
     }
 
-    // 同步流，确保所有 CUDA 操作完成
-    CHECK(cudaStreamSynchronize(stream));
+    checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize(infer)");
+}
+
+std::vector<int> TrtBackend::packImages(const std::vector<Image>& inputs) {
+    // row_bytes 返回单行字节数；整图字节数 = row_bytes * height
+    std::vector<int> row_bytes(inputs.size());
+    size_t total = 0;
+    for (size_t idx = 0; idx < inputs.size(); ++idx) {
+        row_bytes[idx] = inputs[idx].pitch;
+        total += static_cast<size_t>(row_bytes[idx]) * inputs[idx].height;
+    }
+    staging_.allocate(total);
+
+    uint8_t* host = static_cast<uint8_t*>(staging_.host());
+    for (size_t idx = 0; idx < inputs.size(); ++idx) {
+        std::memcpy(host, inputs[idx].ptr, static_cast<size_t>(row_bytes[idx]) * inputs[idx].height);
+        host += static_cast<size_t>(row_bytes[idx]) * inputs[idx].height;
+    }
+    return row_bytes;
+}
+
+void TrtBackend::letterboxOne(const void* src, int src_cols, int src_rows, size_t src_pitch,
+                              int batch_idx, const Transform& tf, cudaStream_t cuda_stream) {
+    float* dst = static_cast<float*>(tensor_infos.front().buffer().device()) + batch_idx * plane_floats_;
+    cudaLetterbox(src, src_cols, src_rows, src_pitch, dst, max_shape.w, max_shape.z,
+                  tf.meta, infer_config.config, cuda_stream);
 }
 
 void TrtBackend::infer(const std::vector<Image>& inputs) {
-    cudaSetDevice(infer_config.device_id);  // 推理前切换设备
-
+    checkCuda(cudaSetDevice(infer_config.device_id), "cudaSetDevice");
     if (dynamic) {
-        dynamicInfer(inputs);
+        inferDirect(inputs);
     } else {
-        staticInfer(inputs);
+        inferWithGraph(inputs);
     }
 }
 

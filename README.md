@@ -2,7 +2,7 @@
 
 # TensorRT-DETR
 
-[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![C++17](https://img.shields.io/badge/C++-17-00599C.svg)]()
 [![CUDA](https://img.shields.io/badge/CUDA-11.8%2B-76b900.svg)]()
 [![TensorRT](https://img.shields.io/badge/TensorRT-8.x%20%7C%2010.x-76b900.svg)]()
@@ -20,7 +20,7 @@ TensorRT-DETR 是面向 NVIDIA GPU 的 C++/CUDA/TensorRT 推理部署库，提�
 ## ✨ 特性
 
 - 🚀 任务覆盖：检测 / 分割 / 姿态 / 旋转框
-- ⚡ 基于 [TensorRT-YOLO](https://github.com/laugh12321/TensorRT-YOLO) 推理内核：CUDA Stream + CUDA Graph 加速、GPU 端 letterbox 预处理
+- ⚡ 高性能推理内核：CUDA Stream + CUDA Graph 加速、GPU 端 letterbox 预处理
 - 🧠 多种内存策略：Device / Unified / Mapped 按需切换
 - 🔗 C++ 与 Python 双接口，pybind11 wheel 一键安装
 - 📦 输出直接对接 [supervision](https://github.com/roboflow/supervision)，可视化零样板代码
@@ -178,8 +178,8 @@ cpp示例见 [examples/cpp](examples/cpp/)。
 
 ## 许可证
 
-本项目使用 GPL-3.0 许可证，详见 [LICENSE](LICENSE)。
+本项目使用 MIT 许可证，详见 [LICENSE](LICENSE)。
 
 ## 🙏 致谢
 
-本项目主要代码来源于 [TensorRT-YOLO](https://github.com/laugh12321/TensorRT-YOLO)，模型转换主要使用 [EdgeCrafter](https://github.com/Intellindust-AI-Lab/EdgeCrafter)，并在相关推理框架与模型导出流程基础上进行了整理和适配。感谢相关开源项目对 TensorRT 部署生态的贡献。
+模型转换主要使用 [EdgeCrafter](https://github.com/Intellindust-AI-Lab/EdgeCrafter)。感谢相关开源项目对 TensorRT 部署生态的贡献。

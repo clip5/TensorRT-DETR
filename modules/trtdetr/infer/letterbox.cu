@@ -1,8 +1,9 @@
 /**
  * @file letterbox.cu
- * @brief 等比例缩放并填充图像，保持原始比例
- * @date 2025-01-09
+ * @brief GPU 端 letterbox 预处理 kernel：等比缩放 + 填充 + CHW 归一化
+ * @date 2026-10-05
  *
+ * @copyright Copyright (c) 2026 TensorRT-DETR Authors. All Rights Reserved.
  */
 
 #include <cstdint>
@@ -11,142 +12,144 @@
 
 namespace trtdetr {
 
-inline __device__ __host__ int iDivUp(int a, int b) {
-    return (a % b != 0) ? (a / b + 1) : (a / b);
+inline __device__ __host__ int ceilDiv(int a, int b) {
+    return (a + b - 1) / b;
 }
 
-__device__ void letterbox(
-    const uint8_t* __restrict__ src, const int src_cols, const int src_rows, const size_t src_pitch,
-    float* __restrict__ dst, const int dst_cols, const int dst_rows, const int4 meta,
-    const ProcessConfig config, int element_x, int element_y) {
-    const int base_x = element_x << 1;  // *2
-    const int base_y = element_y << 1;  // *2
-    if (base_y >= dst_rows) return;
+/**
+ * 单线程处理一个目标像素：
+ * 1. 判断是否落在有效区域内，区域外直接填 border_value；
+ * 2. 区域内将目标像素映射回源图做双线性插值；
+ * 3. swap_rb 后按 plane 分离的 CHW 布局写出并做 alpha/beta 归一化。
+ */
+__device__ void letterboxPixel(
+    const uint8_t* __restrict__ src, int src_cols, int src_rows, size_t src_pitch,
+    float* __restrict__ dst, int dst_cols, int dst_rows, int4 meta,
+    const ProcessConfig& config, int px, int py) {
+    if (px >= dst_cols || py >= dst_rows) return;
 
     const int valid_w  = meta.x;
     const int valid_h  = meta.y;
     const int offset_x = meta.z;
     const int offset_y = meta.w;
 
-    const float scale_x = src_cols * __frcp_rn(valid_w);
-    const float scale_y = src_rows * __frcp_rn(valid_h);
-    const int   vx_end  = offset_x + valid_w;
-    const int   vy_end  = offset_y + valid_h;
+    const bool in_roi =
+        px >= offset_x && px < offset_x + valid_w &&
+        py >= offset_y && py < offset_y + valid_h;
 
-#pragma unroll
-    for (int dy = 0; dy < 2; ++dy) {
-        int py = base_y + dy;
-        if (py >= dst_rows) continue;
+    float3 pixel = make_float3(config.border_value, config.border_value, config.border_value);
 
-#pragma unroll
-        for (int dx = 0; dx < 2; ++dx) {
-            int px = base_x + dx;
-            if (px >= dst_cols) continue;
+    if (in_roi) {
+        // 目标像素中心 -> 源图坐标（浮点）
+        const float scale_x = static_cast<float>(src_cols) / valid_w;
+        const float scale_y = static_cast<float>(src_rows) / valid_h;
+        const float sx = (px - offset_x + 0.5f) * scale_x - 0.5f;
+        const float sy = (py - offset_y + 0.5f) * scale_y - 0.5f;
 
-            const bool in_roi = !((px < offset_x) | (px >= vx_end) | (py < offset_y) | (py >= vy_end));
-            float3     pixel  = make_float3(config.border_value, config.border_value, config.border_value);
+        // 四邻域，夹到源图边界内
+        const int x0 = max(0, min(__float2int_rd(sx), src_cols - 1));
+        const int y0 = max(0, min(__float2int_rd(sy), src_rows - 1));
+        const int x1 = min(x0 + 1, src_cols - 1);
+        const int y1 = min(y0 + 1, src_rows - 1);
 
-            if (in_roi) {
-                const float sx = __fmaf_rn(px - offset_x + 0.5f, scale_x, -0.5f);
-                const float sy = __fmaf_rn(py - offset_y + 0.5f, scale_y, -0.5f);
+        const float fx = max(0.0f, min(sx - x0, 1.0f));
+        const float fy = max(0.0f, min(sy - y0, 1.0f));
 
-                const int x0 = max(0, min(__float2int_rd(sx), src_cols - 2));
-                const int y0 = max(0, min(__float2int_rd(sy), src_rows - 2));
-                const int x1 = x0 + 1;
-                const int y1 = y0 + 1;
+        const uint8_t* row0 = src + y0 * src_pitch;
+        const uint8_t* row1 = src + y1 * src_pitch;
 
-                const float a   = sx - x0;
-                const float b   = sy - y0;
-                const float w00 = (1.0f - a) * (1.0f - b);
-                const float w10 = a * (1.0f - b);
-                const float w01 = (1.0f - a) * b;
-                const float w11 = a * b;
+        const float w00 = (1.0f - fx) * (1.0f - fy);
+        const float w10 = fx * (1.0f - fy);
+        const float w01 = (1.0f - fx) * fy;
+        const float w11 = fx * fy;
 
-                const uint8_t* __restrict__ p00 = src + y0 * src_pitch + x0 * 3;
-                const uint8_t* __restrict__ p10 = src + y0 * src_pitch + x1 * 3;
-                const uint8_t* __restrict__ p01 = src + y1 * src_pitch + x0 * 3;
-                const uint8_t* __restrict__ p11 = src + y1 * src_pitch + x1 * 3;
+        const uint8_t* p00 = row0 + x0 * 3;
+        const uint8_t* p10 = row0 + x1 * 3;
+        const uint8_t* p01 = row1 + x0 * 3;
+        const uint8_t* p11 = row1 + x1 * 3;
 
-                pixel.x = fmaf(w00, __ldg(p00), fmaf(w10, __ldg(p10), fmaf(w01, __ldg(p01), w11 * __ldg(p11))));
-                pixel.y = fmaf(w00, __ldg(p00 + 1), fmaf(w10, __ldg(p10 + 1), fmaf(w01, __ldg(p01 + 1), w11 * __ldg(p11 + 1))));
-                pixel.z = fmaf(w00, __ldg(p00 + 2), fmaf(w10, __ldg(p10 + 2), fmaf(w01, __ldg(p01 + 2), w11 * __ldg(p11 + 2))));
-            }
-
-            if (config.swap_rb) {
-                float temp = pixel.x;
-                pixel.x    = pixel.z;
-                pixel.z    = temp;
-            }
-
-            float* out                   = (float*)dst + py * dst_cols + px;
-            out[0]                       = pixel.x * config.alpha.x + config.beta.x;
-            out[dst_cols * dst_rows]     = pixel.y * config.alpha.y + config.beta.y;
-            out[2 * dst_cols * dst_rows] = pixel.z * config.alpha.z + config.beta.z;
-        }
+        pixel.x = w00 * __ldg(p00)     + w10 * __ldg(p10)     + w01 * __ldg(p01)     + w11 * __ldg(p11);
+        pixel.y = w00 * __ldg(p00 + 1) + w10 * __ldg(p10 + 1) + w01 * __ldg(p01 + 1) + w11 * __ldg(p11 + 1);
+        pixel.z = w00 * __ldg(p00 + 2) + w10 * __ldg(p10 + 2) + w01 * __ldg(p01 + 2) + w11 * __ldg(p11 + 2);
     }
+
+    if (config.swap_rb) {
+        float tmp = pixel.x;
+        pixel.x   = pixel.z;
+        pixel.z   = tmp;
+    }
+
+    const size_t plane = static_cast<size_t>(dst_cols) * dst_rows;
+    float* out = dst + static_cast<size_t>(py) * dst_cols + px;
+    out[0]           = pixel.x * config.alpha.x + config.beta.x;
+    out[plane]       = pixel.y * config.alpha.y + config.beta.y;
+    out[2 * plane]   = pixel.z * config.alpha.z + config.beta.z;
 }
 
-__global__ void gpuLetterbox(const void* __restrict__ src, const int src_cols, const int src_rows, const size_t src_pitch,
-                             void* __restrict__ dst, const int dst_cols, const int dst_rows, const int4 meta, const ProcessConfig config) {
-    int element_x = blockDim.x * blockIdx.x + threadIdx.x;
-    int element_y = blockDim.y * blockIdx.y + threadIdx.y;
-
-    letterbox(static_cast<const uint8_t*>(src), src_cols, src_rows, src_pitch,
-              static_cast<float*>(dst), dst_cols, dst_rows, meta, config,
-              element_x, element_y);
+__global__ void letterboxKernel(
+    const uint8_t* __restrict__ src, int src_cols, int src_rows, size_t src_pitch,
+    float* __restrict__ dst, int dst_cols, int dst_rows, int4 meta,
+    const ProcessConfig config) {
+    const int px = blockIdx.x * blockDim.x + threadIdx.x;
+    const int py = blockIdx.y * blockDim.y + threadIdx.y;
+    letterboxPixel(src, src_cols, src_rows, src_pitch, dst, dst_cols, dst_rows, meta, config, px, py);
 }
 
-__global__ void gpuMutliLetterbox(const void* __restrict__ src, const int src_cols, const int src_rows, const size_t src_pitch,
-                                  void* __restrict__ dst, const int dst_cols, const int dst_rows, const int4 meta, const ProcessConfig config,
-                                  int num_images) {
-    int image_idx = blockIdx.z;
-    if (image_idx >= num_images) return;
+__global__ void letterboxBatchKernel(
+    const uint8_t* __restrict__ src, int src_cols, int src_rows, size_t src_pitch,
+    float* __restrict__ dst, int dst_cols, int dst_rows, int4 meta,
+    const ProcessConfig config, int num_images) {
+    const int batch = blockIdx.z;
+    if (batch >= num_images) return;
+    const int px = blockIdx.x * blockDim.x + threadIdx.x;
+    const int py = blockIdx.y * blockDim.y + threadIdx.y;
 
-    int element_x = blockDim.x * blockIdx.x + threadIdx.x;
-    int element_y = blockDim.y * blockIdx.y + threadIdx.y;
-
-    letterbox(static_cast<const uint8_t*>(src) + image_idx * src_rows * src_pitch,
-              src_cols, src_rows, src_pitch,
-              static_cast<float*>(dst) + image_idx * dst_rows * dst_cols * 3,
-              dst_cols, dst_rows,
-              meta, config,
-              element_x, element_y);
+    const size_t src_image_bytes = static_cast<size_t>(src_rows) * src_pitch;
+    const size_t dst_image_floats = static_cast<size_t>(dst_rows) * dst_cols * 3;
+    letterboxPixel(src + batch * src_image_bytes, src_cols, src_rows, src_pitch,
+                   dst + batch * dst_image_floats, dst_cols, dst_rows, meta, config, px, py);
 }
 
 void Transform::update(int src_width, int src_height, int dst_width, int dst_height) {
+    // 尺寸未变化时直接复用上次结果，避免每帧重复计算
     if (src_width == last_src_width_ && src_height == last_src_height_) return;
     last_src_width_  = src_width;
     last_src_height_ = src_height;
 
-    scale        = std::min(static_cast<float>(dst_width) / src_width, static_cast<float>(dst_height) / src_height);
-    int valid_w  = static_cast<int>(roundf(scale * src_width));
-    int valid_h  = static_cast<int>(roundf(scale * src_height));
-    int offset_x = (dst_width - valid_w) / 2;
-    int offset_y = (dst_height - valid_h) / 2;
-    meta         = make_int4(valid_w, valid_h, offset_x, offset_y);
+    // 取宽高缩放比中较小者以保持纵横比；居中放置，四周均匀填充
+    scale = std::min(static_cast<float>(dst_width) / src_width,
+                     static_cast<float>(dst_height) / src_height);
+    const int valid_w  = static_cast<int>(roundf(scale * src_width));
+    const int valid_h  = static_cast<int>(roundf(scale * src_height));
+    const int offset_x = (dst_width - valid_w) / 2;
+    const int offset_y = (dst_height - valid_h) / 2;
+    meta = make_int4(valid_w, valid_h, offset_x, offset_y);
 }
 
 void Transform::apply(float x, float y, float* transformed_x, float* transformed_y) const {
+    // 逆变换：先减去填充偏移，再除以缩放比例，还原到原始图像坐标系
     *transformed_x = (x - meta.z) / scale;
     *transformed_y = (y - meta.w) / scale;
 }
 
-void cudaLetterbox(const void* src, const int src_cols, const int src_rows, const size_t src_pitch,
-                   void* dst, const int dst_cols, const int dst_rows,
-                   const int4 meta, const ProcessConfig config, cudaStream_t stream) {
-    // launch kernel
-    const dim3 blockDim(16, 16);
-    const dim3 gridDim(iDivUp(dst_cols, blockDim.x * 2), iDivUp(dst_rows, blockDim.y * 2));
-    gpuLetterbox<<<gridDim, blockDim, 0, stream>>>(src, src_cols, src_rows, src_pitch, dst, dst_cols, dst_rows, meta, config);
+void cudaLetterbox(const void* src, int src_cols, int src_rows, size_t src_pitch,
+                   void* dst, int dst_cols, int dst_rows, int4 meta,
+                   ProcessConfig config, cudaStream_t stream) {
+    const dim3 block(32, 8);
+    const dim3 grid(ceilDiv(dst_cols, block.x), ceilDiv(dst_rows, block.y));
+    letterboxKernel<<<grid, block, 0, stream>>>(
+        static_cast<const uint8_t*>(src), src_cols, src_rows, src_pitch,
+        static_cast<float*>(dst), dst_cols, dst_rows, meta, config);
 }
 
-void cudaMultiLetterbox(const void* src, const int src_cols, const int src_rows, const size_t src_pitch,
-                        void* dst, const int dst_cols, const int dst_rows,
-                        const int4 meta, const ProcessConfig config, int num_images, cudaStream_t stream) {
-    // launch kernel
-    const dim3 blockDim(16, 16);
-    const dim3 gridDim(iDivUp(dst_cols, blockDim.x * 2), iDivUp(dst_rows, blockDim.y * 2), num_images);
-    gpuMutliLetterbox<<<gridDim, blockDim, 0, stream>>>(src, src_cols, src_rows, src_pitch, dst, dst_cols, dst_rows, meta, config, num_images);
+void cudaMultiLetterbox(const void* src, int src_cols, int src_rows, size_t src_pitch,
+                        void* dst, int dst_cols, int dst_rows, int4 meta,
+                        ProcessConfig config, int num_images, cudaStream_t stream) {
+    const dim3 block(32, 8);
+    const dim3 grid(ceilDiv(dst_cols, block.x), ceilDiv(dst_rows, block.y), num_images);
+    letterboxBatchKernel<<<grid, block, 0, stream>>>(
+        static_cast<const uint8_t*>(src), src_cols, src_rows, src_pitch,
+        static_cast<float*>(dst), dst_cols, dst_rows, meta, config, num_images);
 }
 
 }  // namespace trtdetr

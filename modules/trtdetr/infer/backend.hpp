@@ -1,13 +1,16 @@
 /**
  * @file backend.hpp
- * @brief TensorRT 推理后端定义
- * @date 2025-01-15
+ * @brief TensorRT 推理后端：引擎加载、预处理调度、动态 shape 处理与 CUDA Graph 重放
+ * @date 2026-10-05
  *
+ * @copyright Copyright (c) 2026 TensorRT-DETR Authors. All Rights Reserved.
  */
 
 #pragma once
 
 #include <NvInferRuntime.h>
+
+#include <cuda_runtime.h>
 
 #include <memory>
 #include <string>
@@ -22,66 +25,65 @@
 namespace trtdetr {
 
 /**
- * @brief TensorRT 后端类，用于执行推理操作。
+ * @brief TensorRT 推理后端
+ *
+ * 生命周期：
+ *   1. 构造时加载引擎并枚举 IO 张量，推断输入批次上限（max_shape.x）与
+ *      模型输入分辨率（max_shape.w/z = 宽/高，y = 通道数）；
+ *   2. 静态 shape 引擎额外做一次预热并捕获 CUDA Graph（letterbox -> 推理 -> 回传），
+ *      后续推理仅更新图节点参数后重放；
+ *   3. 动态 shape 引擎每次按实际 batch 重新设定 shape 并直接 enqueue。
  */
 class TrtBackend {
 public:
-    /**
-     * @brief 构造函数，用于初始化 TrtBackend 对象。
-     *
-     * @param trt_engine_file TensorRT 引擎文件路径。
-     * @param infer_config 推理配置指针。
-     */
     TrtBackend(const std::string& trt_engine_file, const InferConfig& infer_config);
-
-    /**
-     * @brief 默认构造函数。
-     */
     TrtBackend() = default;
-
-    /**
-     * @brief 析构函数。
-     */
     ~TrtBackend();
 
-    /**
-     * @brief 克隆 TrtBackend 对象。
-     *
-     * @return 克隆后的 TrtBackend 对象的智能指针。
-     */
+    /// 共享引擎、新建 context 与 stream 的浅拷贝（多线程推理用）
     std::unique_ptr<TrtBackend> clone();
 
-    /**
-     * @brief 执行推理操作。
-     *
-     * @param inputs 输入图像向量。
-     */
+    /// 对一批图像执行预处理 + 推理 + 输出回传（异步，动态路径末尾同步）
     void infer(const std::vector<Image>& inputs);
 
     cudaStream_t            stream;        // < CUDA 流
     InferConfig             infer_config;  // < 推理选项
-    std::vector<TensorInfo> tensor_infos;  // < 张量信息向量
-    std::vector<Transform>  transforms;    // < 仿射变换向量
-    int4                    min_shape;     // < 最小形状
-    int4                    max_shape;     // < 最大形状
-    bool                    dynamic;       // < 是否为动态形状
+    std::vector<TensorInfo> tensor_infos;  // < IO 张量信息（[0] 恒为输入）
+    std::vector<Transform>  transforms;    // < 每个批次位的坐标变换
+    int4                    min_shape;     // < 动态引擎的最小 profile (batch, C, H, W)
+    int4                    max_shape;     // < 最大 profile / 静态 shape (x=batch, y=C, z=H, w=W)
+    bool                    dynamic;       // < 引擎是否为动态 batch/shape
 
 private:
-    void getTensorInfo();
-    void initialize();
-    void captureCudaGraph();
-    void dynamicInfer(const std::vector<Image>& inputs);
-    void staticInfer(const std::vector<Image>& inputs);
+    /// 枚举 IO 张量，填充 tensor_infos 与 min/max_shape、dynamic 标志
+    void queryTensors();
 
-    std::unique_ptr<TRTManager> manager_;        // < TensorRT 管理器对象的智能指针
-    CudaGraph                   cuda_graph_;     // < CUDA 图
-    std::unique_ptr<BaseBuffer> inputs_buffer_;  // < 输入缓冲区智能指针
-    BufferType                  buffer_type_;    // < 缓冲区类型
+    /// 分配输入 staging 缓冲并准备 transforms
+    void setupBuffers();
 
-    bool zero_copy_;                             // < 是否为零拷贝
+    /// 预热 + 捕获 CUDA Graph（仅静态引擎）
+    void captureGraph();
 
-    int input_size_;                             // < 输入大小
-    int infer_size_;                             // < 推理大小
+    /// 静态引擎推理路径：更新图节点参数后重放
+    void inferWithGraph(const std::vector<Image>& inputs);
+
+    /// 动态引擎推理路径：setInputShape + 直接 enqueue
+    void inferDirect(const std::vector<Image>& inputs);
+
+    /// 把一批 CPU 图像打包进 staging 缓冲，返回各图行字节数
+    std::vector<int> packImages(const std::vector<Image>& inputs);
+
+    /// 对第 idx 批执行 letterbox kernel
+    void letterboxOne(const void* src, int src_cols, int src_rows, size_t src_pitch,
+                      int batch_idx, const Transform& tf, cudaStream_t stream);
+
+    std::unique_ptr<TRTManager> manager_;  // < 引擎三件套
+    CudaGraph        graph_;               // < 静态引擎的推理图
+    Buffer           staging_;             // < CPU 输入 staging（Pinned/Mapped/Managed）
+    MemoryType       staging_type_;        // < staging 缓冲策略
+    bool             zero_copy_;           // < 集成显卡零拷贝支持
+    size_t           fixed_input_bytes_;   // < input_shape 固定时单张图像字节数
+    int              plane_floats_;        // < 单批模型输入元素数 C*H*W
 };
 
 }  // namespace trtdetr

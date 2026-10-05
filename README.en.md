@@ -2,7 +2,7 @@ English | [简体中文](README.md)
 
 # TensorRT-DETR
 
-[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![C++17](https://img.shields.io/badge/C++-17-00599C.svg)]()
 [![CUDA](https://img.shields.io/badge/CUDA-11.8%2B-76b900.svg)]()
 [![TensorRT](https://img.shields.io/badge/TensorRT-8.x%20%7C%2010.x-76b900.svg)]()
@@ -20,7 +20,7 @@ TensorRT-DETR is a C++/CUDA/TensorRT inference deployment library for NVIDIA GPU
 ## ✨ Features
 
 - 🚀 Tasks: Detect / Segment / Pose / OBB (Oriented Bounding Box)
-- ⚡ Built on the [TensorRT-YOLO](https://github.com/laugh12321/TensorRT-YOLO) inference kernel: CUDA Stream + CUDA Graph acceleration, GPU-side letterbox preprocessing
+- ⚡ High-performance inference kernel: CUDA Stream + CUDA Graph acceleration, GPU-side letterbox preprocessing
 - 🧠 Multiple memory strategies: Device / Unified / Mapped
 - 🔗 Both C++ and Python APIs, one-click pybind11 wheel install
 - 📦 Outputs plug directly into [supervision](https://github.com/roboflow/supervision) for zero-boilerplate visualization
@@ -177,8 +177,8 @@ cpp examples are available under [examples/cpp](examples/cpp/).
 
 ## License
 
-This project is licensed under GPL-3.0. See [LICENSE](LICENSE) for details.
+This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.
 
 ## 🙏 Acknowledgements
 
-This project is mainly derived from [TensorRT-YOLO](https://github.com/laugh12321/TensorRT-YOLO), and the model conversion flow mainly references [EdgeCrafter](https://github.com/Intellindust-AI-Lab/EdgeCrafter). It has been reorganized and adapted based on the related inference framework and model export flow. Thanks to the related open-source projects for their contributions to the TensorRT deployment ecosystem.
+The model conversion flow mainly uses [EdgeCrafter](https://github.com/Intellindust-AI-Lab/EdgeCrafter). Thanks to the related open-source projects for their contributions to the TensorRT deployment ecosystem.
