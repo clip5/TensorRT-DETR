@@ -68,8 +68,10 @@ class TRTDETR:
                                                    (e.g. video analysis). Does **not** change model
                                                    native shape. Default None (dynamic).
             detect_variant (str, optional): Output layout for `task='detect'`. One of
-                                            {'auto', 'detr', 'rfdetr', 'yolo'}. Default 'auto', which
-                                            sniffs the layout from engine outputs. Set explicitly when
+                                            {'auto', 'detr', 'detrdeploy', 'rfdetr', 'yolo'}. Default
+                                            'auto', which sniffs the layout from engine outputs. Use
+                                            'detrdeploy' for official RT-DETR/D-FINE/DEIM engines with
+                                            `images` + `orig_target_sizes` inputs. Set explicitly when
                                             the engine uses non-standard tensor names.
         """
         option = C.option.InferOption()
@@ -101,6 +103,13 @@ class TRTDETR:
             "detr":        C.option.DetectVariant.EdgeDETR,
             "edge":        C.option.DetectVariant.EdgeDETR,
             "edgedetr":    C.option.DetectVariant.EdgeDETR,
+            "detrdeploy":  C.option.DetectVariant.DETRDeploy,
+            "deploy":      C.option.DetectVariant.DETRDeploy,
+            "rtdetr":      C.option.DetectVariant.DETRDeploy,
+            "dfine":       C.option.DetectVariant.DETRDeploy,
+            "deim":        C.option.DetectVariant.DETRDeploy,
+            "deimv2":      C.option.DetectVariant.DETRDeploy,
+            "lwdetr":      C.option.DetectVariant.DETRDeploy,
             "rfdetr":      C.option.DetectVariant.RFDETR,
             "rf-detr":     C.option.DetectVariant.RFDETR,
             "yolo":        C.option.DetectVariant.YoloEnd2End,
@@ -178,6 +187,8 @@ class TRTDETR:
         if isinstance(source, list):
             if all(isinstance(s, (str, Path)) for s in source):
                 source = [cv2.imread(str(s)) for s in source]
+                if any(img is None for img in source):
+                    raise ValueError("failed to read one or more image paths")
             elif all(isinstance(s, np.ndarray) for s in source):
                 pass
             else:
@@ -189,8 +200,12 @@ class TRTDETR:
         else:
             if isinstance(source, (str, Path)):
                 img = cv2.imread(str(Path(source)))
+                if img is None:
+                    raise ValueError(f"failed to read image: {source}")
             elif isinstance(source, np.ndarray):
                 img = source
+            else:
+                raise ValueError("source must be str, Path, np.ndarray, or a list of them")
             return convert_to_sv(self._model.predict(img), img.shape[:2])
 
     def profile(self) -> Tuple[str, str, str]:

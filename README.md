@@ -108,6 +108,8 @@ pip install dist/trtdetr-*.whl
 
 本项目支持的模型主要基于 [EdgeCrafter](https://github.com/Intellindust-AI-Lab/EdgeCrafter) 转换得到。转换模型时，对 EdgeCrafter 的 Python 导出流程做了部分修改，参考 [assets/export_onnx.py](assets/export_onnx.py) 脚本：导出的 ONNX 仅保留图像输入 `images`，不再额外输入原图尺寸等信息。
 
+同时也原生支持官方 [RT-DETR](https://github.com/lyuwenyu/RT-DETR)、[D-FINE](https://github.com/Peterande/D-FINE)、[DEIM / DEIMv2](https://github.com/ShihuaHuang95/DEIM)、[LW-DETR](https://github.com/Atten4Vis/LW-DETR) 等导出的双输入引擎（`images` + `orig_target_sizes`）：后端会自动填充每张原图的宽高，并直接使用模型输出的原图像素坐标（`DetectVariant::DETRDeploy`，Auto 自动识别）。RF-DETR 与 YOLO26 端到端输出同样支持。
+
 此外，旋转目标检测基于 [RiO-DETR](https://github.com/RicePasteM/RiO-DETR)，其官方 ONNX 为单输入 `labels/boxes/scores` 三输出，可直接用 `trtexec` 构建 engine，转换说明见 [assets/export/README.md](assets/export/README.md)。
 
 导出 ONNX 后，可继续使用 TensorRT 工具链构建 engine，再由本项目进行推理部署。

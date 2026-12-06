@@ -20,6 +20,25 @@
 
 namespace trtdetr {
 
+namespace {
+
+/// 标签张量可能是 int64 / int32 / float，统一读出为 int
+int labelAt(TensorInfo& tensor, int batch, int i) {
+    const size_t offset = static_cast<size_t>(batch) * tensor.shape.d[1] + i;
+    switch (tensor.dtype()) {
+        case nvinfer1::DataType::kINT32:
+            return static_cast<const int32_t*>(tensor.buffer().host())[offset];
+        case nvinfer1::DataType::kINT64:
+            return static_cast<int>(static_cast<const int64_t*>(tensor.buffer().host())[offset]);
+        case nvinfer1::DataType::kFLOAT:
+            return static_cast<int>(static_cast<const float*>(tensor.buffer().host())[offset]);
+        default:
+            throw std::runtime_error(MAKE_ERROR_MESSAGE("unsupported labels dtype"));
+    }
+}
+
+}  // namespace
+
 Image::Image(void* data, int width, int height) : ptr(data), width(width), height(height), channels(3), pitch(width * sizeof(uint8_t) * 3) {
     if (width <= 0 || height <= 0) {
         throw std::invalid_argument(MAKE_ERROR_MESSAGE("Image: width and height must be positive"));
@@ -92,7 +111,12 @@ public:
     void        setBorderValue(float value) { infer_config.config.border_value = value; }
     void        setConfThresh(float thresh) { infer_config.config.conf_thresh = thresh; };
     void        setNormalizeParams(const std::vector<float>& mean, const std::vector<float>& std) {
-        assert(mean.size() == 3 && std.size() == 3 && "ProcessConfig: requires the size of mean and std to be 3.");
+        if (mean.size() != 3 || std.size() != 3) {
+            throw std::invalid_argument(MAKE_ERROR_MESSAGE("ProcessConfig: requires the size of mean and std to be 3."));
+        }
+        for (float s : std) {
+            if (s == 0.0f) throw std::invalid_argument(MAKE_ERROR_MESSAGE("ProcessConfig: std must be non-zero"));
+        }
 
         infer_config.config.alpha.x = 1.0 / 255.0f / std[0];
         infer_config.config.alpha.y = 1.0 / 255.0f / std[1];
@@ -139,7 +163,26 @@ public:
         clone_impl->backend_         = backend_->clone();
         clone_impl->infer_gpu_trace_ = std::make_unique<GpuTimer>(clone_impl->backend_->stream);
         clone_impl->infer_cpu_trace_ = std::make_unique<CpuTimer>();
-        clone_impl->detect_variant_resolved_ = detect_variant_resolved_;  // 继承已解析的检测变体
+        // 继承已解析的变体与输出槽位
+        clone_impl->detect_variant_resolved_ = detect_variant_resolved_;
+        clone_impl->det_label_slot_          = det_label_slot_;
+        clone_impl->det_box_slot_            = det_box_slot_;
+        clone_impl->det_score_slot_          = det_score_slot_;
+        clone_impl->det_logit_slot_          = det_logit_slot_;
+        clone_impl->obb_slots_resolved_      = obb_slots_resolved_;
+        clone_impl->obb_box_slot_            = obb_box_slot_;
+        clone_impl->obb_score_slot_          = obb_score_slot_;
+        clone_impl->obb_num_slot_            = obb_num_slot_;
+        clone_impl->obb_class_slot_          = obb_class_slot_;
+        clone_impl->seg_slots_resolved_      = seg_slots_resolved_;
+        clone_impl->seg_label_slot_          = seg_label_slot_;
+        clone_impl->seg_box_slot_            = seg_box_slot_;
+        clone_impl->seg_score_slot_          = seg_score_slot_;
+        clone_impl->seg_mask_slot_           = seg_mask_slot_;
+        clone_impl->pose_slots_resolved_     = pose_slots_resolved_;
+        clone_impl->pose_score_slot_         = pose_score_slot_;
+        clone_impl->pose_class_slot_         = pose_class_slot_;
+        clone_impl->pose_kpt_slot_           = pose_kpt_slot_;
         return clone_impl;
     }
 
@@ -204,9 +247,20 @@ public:
         return result;
     }
 
+    // 按变体解析出的输出槽位访问张量（输出不保证从 tensor_infos[1] 开始）
+    TensorInfo& out(int slot) { return backend_->outputAt(static_cast<size_t>(slot)); }
+
+    Transform& transformAt(int idx) {
+        return backend_->infer_config.input_shape.has_value() ? backend_->transforms.front()
+                                                             : backend_->transforms[idx];
+    }
+
+    // 引擎带 orig_target_sizes 时，后处理输出的框/关键点已在原图像素坐标系
+    bool outputsInPixels() const { return backend_->has_orig_size_input_; }
+
     // ClassifyModel 的后处理方法实现
     ClassifyRes postProcessClassify(int idx) {
-        auto&  tensor_info = backend_->tensor_infos[1];
+        auto&  tensor_info = out(0);
         float* topk        = static_cast<float*>(tensor_info.buffer().host()) + idx * tensor_info.shape.d[1] * tensor_info.shape.d[2];
 
         ClassifyRes result;
@@ -230,6 +284,7 @@ public:
         }
 
         switch (detect_variant_resolved_) {
+            case DetectVariant::DETRDeploy:  return postProcessDetectDETRDeploy(idx);
             case DetectVariant::RFDETR:      return postProcessDetectRFDETR(idx);
             case DetectVariant::YoloEnd2End: return postProcessDetectYoloE2E(idx);
             case DetectVariant::EdgeDETR:
@@ -237,28 +292,23 @@ public:
         }
     }
 
-    // EdgeCrafter / D-FINE / RT-DETR 风格：3 个输出（labels / boxes / scores，boxes 为归一化 xyxy）
+    // EdgeCrafter / 单输入 RT-DETR 风格：3 个输出（labels / boxes / scores，boxes 为归一化 xyxy）
     DetectRes postProcessDetectEdgeDETR(int idx) {
-        auto& input_tensor = backend_->tensor_infos[0];
-        auto& class_tensor = backend_->tensor_infos[1];
-        auto& box_tensor   = backend_->tensor_infos[2];
-        auto& score_tensor = backend_->tensor_infos[3];
+        auto& class_tensor = out(det_label_slot_);
+        auto& box_tensor   = out(det_box_slot_);
+        auto& score_tensor = out(det_score_slot_);
 
-        int    max_num = class_tensor.shape.d[1];
-        int64_t*   classes = static_cast<int64_t*>(class_tensor.buffer().host()) + idx * class_tensor.shape.d[1];
-        float* boxes   = static_cast<float*>(box_tensor.buffer().host()) + idx * box_tensor.shape.d[1] * box_tensor.shape.d[2];
-        float* scores  = static_cast<float*>(score_tensor.buffer().host()) + idx * score_tensor.shape.d[1];
+        int      max_num   = box_tensor.shape.d[1];
+        float*   boxes     = static_cast<float*>(box_tensor.buffer().host()) + idx * box_tensor.shape.d[1] * box_tensor.shape.d[2];
+        float*   scores    = static_cast<float*>(score_tensor.buffer().host()) + idx * score_tensor.shape.d[1];
 
         DetectRes result;
-        result.num   = 0;
-        int box_size = box_tensor.shape.d[2];
-        int height = input_tensor.shape.d[2];
-        int width  = input_tensor.shape.d[3];
+        result.num        = 0;
+        int   box_size    = box_tensor.shape.d[2];
+        int   height      = backend_->imageInput().shape.d[2];
+        int   width       = backend_->imageInput().shape.d[3];
         float conf_thresh = backend_->infer_config.config.conf_thresh;
-
-        auto& transform = backend_->infer_config.input_shape.has_value()
-                              ? backend_->transforms.front()
-                              : backend_->transforms[idx];
+        auto& transform   = transformAt(idx);
 
         result.boxes.reserve(max_num);
         result.scores.reserve(max_num);
@@ -276,7 +326,39 @@ public:
 
             result.boxes.emplace_back(Box{left, top, right, bottom});
             result.scores.push_back(scores[i]);
-            result.classes.push_back(classes[i]);
+            result.classes.push_back(labelAt(class_tensor, idx, i));
+            ++result.num;
+        }
+
+        return result;
+    }
+
+    // 官方 RT-DETR / D-FINE / DEIM / DEIMv2 导出：images + orig_target_sizes，
+    // 3 个输出（labels / boxes / scores），boxes 已是原图像素 xyxy，无需缩放与反变换
+    DetectRes postProcessDetectDETRDeploy(int idx) {
+        auto& class_tensor = out(det_label_slot_);
+        auto& box_tensor   = out(det_box_slot_);
+        auto& score_tensor = out(det_score_slot_);
+
+        int    max_num = box_tensor.shape.d[1];
+        int    box_size = box_tensor.shape.d[2];
+        float* boxes   = static_cast<float*>(box_tensor.buffer().host()) + idx * max_num * box_size;
+        float* scores  = static_cast<float*>(score_tensor.buffer().host()) + idx * score_tensor.shape.d[1];
+        float  conf_thresh = backend_->infer_config.config.conf_thresh;
+
+        DetectRes result;
+        result.num = 0;
+        result.boxes.reserve(max_num);
+        result.scores.reserve(max_num);
+        result.classes.reserve(max_num);
+
+        for (int i = 0; i < max_num; ++i) {
+            if (scores[i] <= conf_thresh) continue;
+            const int base_index = i * box_size;
+            result.boxes.emplace_back(Box{boxes[base_index], boxes[base_index + 1],
+                                          boxes[base_index + 2], boxes[base_index + 3]});
+            result.scores.push_back(scores[i]);
+            result.classes.push_back(labelAt(class_tensor, idx, i));
             ++result.num;
         }
 
@@ -285,10 +367,8 @@ public:
 
     // RF-DETR 风格：2 个输出（pred_boxes 归一化 cxcywh + logits 原始 logit，需要 sigmoid + argmax）
     DetectRes postProcessDetectRFDETR(int idx) {
-        auto& input_tensor = backend_->tensor_infos[0];
-        // 在 resolveDetectVariant() 中确保了 tensor_infos[1]=pred_boxes, tensor_infos[2]=logits
-        auto& box_tensor    = backend_->tensor_infos[1];
-        auto& logit_tensor  = backend_->tensor_infos[2];
+        auto& box_tensor    = out(det_box_slot_);
+        auto& logit_tensor  = out(det_logit_slot_);
 
         int    max_num     = box_tensor.shape.d[1];
         int    num_classes = logit_tensor.shape.d[2];
@@ -297,13 +377,10 @@ public:
 
         DetectRes result;
         result.num        = 0;
-        int   height      = input_tensor.shape.d[2];
-        int   width       = input_tensor.shape.d[3];
+        int   height      = backend_->imageInput().shape.d[2];
+        int   width       = backend_->imageInput().shape.d[3];
         float conf_thresh = backend_->infer_config.config.conf_thresh;
-
-        auto& transform = backend_->infer_config.input_shape.has_value()
-                              ? backend_->transforms.front()
-                              : backend_->transforms[idx];
+        auto& transform   = transformAt(idx);
 
         result.boxes.reserve(max_num);
         result.scores.reserve(max_num);
@@ -349,7 +426,7 @@ public:
 
     // YOLO end-to-end 风格：1 个输出 [B, N, 6]（xyxy 已在模型输入空间像素、score、class）
     DetectRes postProcessDetectYoloE2E(int idx) {
-        auto& out_tensor = backend_->tensor_infos[1];
+        auto& out_tensor = out(det_box_slot_);
 
         int    max_num = out_tensor.shape.d[1];
         int    stride  = out_tensor.shape.d[2];  // 通常为 6
@@ -358,10 +435,7 @@ public:
         DetectRes result;
         result.num        = 0;
         float conf_thresh = backend_->infer_config.config.conf_thresh;
-
-        auto& transform = backend_->infer_config.input_shape.has_value()
-                              ? backend_->transforms.front()
-                              : backend_->transforms[idx];
+        auto& transform   = transformAt(idx);
 
         result.boxes.reserve(max_num);
         result.scores.reserve(max_num);
@@ -392,104 +466,120 @@ public:
 
     // 根据输出张量数量与形状嗅探检测输出变体（不依赖 tensor 名称，兼容不同导出脚本）
     DetectVariant resolveDetectVariant() {
-        // 用户显式指定则直接返回
-        DetectVariant requested = backend_->infer_config.detect_variant;
-        if (requested != DetectVariant::Auto) return requested;
+        const int           num_outputs = static_cast<int>(backend_->numOutputs());
+        const DetectVariant requested   = backend_->infer_config.detect_variant;
 
-        // 统计输出张量数量（tensor_infos[0] 恒为 input）
-        int num_outputs = 0;
-        for (auto& ti : backend_->tensor_infos) {
-            if (!ti.input) ++num_outputs;
-        }
-
-        auto shape_str = [&]() {
-            std::stringstream ss;
-            for (auto& ti : backend_->tensor_infos) {
-                if (ti.input) continue;
-                ss << ti.name << "[";
-                for (int d = 0; d < ti.shape.nbDims; ++d) {
-                    if (d) ss << ",";
-                    ss << ti.shape.d[d];
+        DetectVariant variant = requested;
+        if (variant == DetectVariant::Auto) {
+            if (num_outputs == 1) {
+                // 1 个输出 & 最后一维为 6  ->  YOLO end-to-end [B, N, 6]
+                auto& ti = backend_->outputAt(0);
+                if (ti.shape.nbDims >= 3 && ti.shape.d[ti.shape.nbDims - 1] == 6) {
+                    variant = DetectVariant::YoloEnd2End;
+                } else {
+                    throw std::runtime_error(MAKE_ERROR_MESSAGE(
+                        "DetectModel: single-output engine but shape is not [B,N,6]; please setDetectVariant explicitly. outputs=" + shapeSummary()));
                 }
-                ss << "] ";
+            } else if (num_outputs == 2) {
+                // RF-DETR：一路 [B,N,4](boxes)，一路 [B,N,C>4](logits)
+                variant = DetectVariant::RFDETR;
+            } else if (num_outputs == 3) {
+                // 带 orig_target_sizes 的官方导出：boxes 已是原图像素；否则为归一化坐标
+                variant = backend_->has_orig_size_input_ ? DetectVariant::DETRDeploy : DetectVariant::EdgeDETR;
+            } else {
+                throw std::runtime_error(MAKE_ERROR_MESSAGE(
+                    "DetectModel: unsupported number of output tensors=" + std::to_string(num_outputs) + "; outputs=" + shapeSummary()));
             }
-            return ss.str();
-        };
-
-        // 1 个输出 & 最后一维为 6  ->  YOLO end-to-end [B, N, 6]
-        if (num_outputs == 1) {
-            auto& ti = backend_->tensor_infos[1];
-            if (ti.shape.nbDims >= 3 && ti.shape.d[ti.shape.nbDims - 1] == 6) {
-                return DetectVariant::YoloEnd2End;
-            }
-            throw std::runtime_error(MAKE_ERROR_MESSAGE(
-                "DetectModel: single-output engine but shape is not [B,N,6]; please setDetectVariant explicitly. outputs=" + shape_str()));
         }
 
-        // 2 个输出：按 shape 判定 RF-DETR，一路 [B,N,4](boxes)，一路 [B,N,C>4](logits)，且 N 一致
-        if (num_outputs == 2) {
-            auto& t1 = backend_->tensor_infos[1];
-            auto& t2 = backend_->tensor_infos[2];
-
-            auto looks_like_box    = [](const nvinfer1::Dims& d) { return d.nbDims == 3 && d.d[2] == 4; };
-            auto looks_like_logits = [](const nvinfer1::Dims& d) { return d.nbDims == 3 && d.d[2] > 4;  };
-
-            const bool same_n = (t1.shape.nbDims == 3 && t2.shape.nbDims == 3 && t1.shape.d[1] == t2.shape.d[1]);
-            if (same_n && looks_like_box(t1.shape) && looks_like_logits(t2.shape)) {
-                return DetectVariant::RFDETR;
-            }
-            if (same_n && looks_like_box(t2.shape) && looks_like_logits(t1.shape)) {
-                // 规范化顺序：tensor_infos[1]=boxes, tensor_infos[2]=logits
-                std::swap(backend_->tensor_infos[1], backend_->tensor_infos[2]);
-                return DetectVariant::RFDETR;
-            }
-            throw std::runtime_error(MAKE_ERROR_MESSAGE(
-                "DetectModel: two-output engine but shapes do not match RF-DETR (expect [B,N,4] + [B,N,C>4]); outputs=" + shape_str()));
-        }
-
-        // 3 个输出  ->  EdgeCrafter / D-FINE / RT-DETR
-        if (num_outputs == 3) {
-            return DetectVariant::EdgeDETR;
-        }
-
-        throw std::runtime_error(MAKE_ERROR_MESSAGE(
-            "DetectModel: unsupported number of output tensors=" + std::to_string(num_outputs) + "; outputs=" + shape_str()));
+        resolveDetectSlots(variant);
+        return variant;
     }
 
-    // OBBModel 的后处理方法实现：EdgeCrafter / RT-DETRv2-OBB 风格
-    // 3 个输出：labels[B,N](int64)、boxes[B,N,5](归一化 cx,cy,w,h,theta)、scores[B,N]
-    OBBRes postProcessOBBOBB(int idx) {
-        auto& input_tensor = backend_->tensor_infos[0];
-        auto& class_tensor = backend_->tensor_infos[1];
-        auto& box_tensor   = backend_->tensor_infos[2];
-        auto& score_tensor = backend_->tensor_infos[3];
+    // 按 shape/dtype 识别 labels / boxes / scores（或 RF-DETR 的 boxes / logits）所在槽位
+    void resolveDetectSlots(DetectVariant variant) {
+        det_label_slot_ = det_box_slot_ = det_score_slot_ = det_logit_slot_ = -1;
+        const int num_outputs = static_cast<int>(backend_->numOutputs());
 
-        int    max_num = class_tensor.shape.d[1];
-        auto label_at = [&](int i) -> int {
-            switch (class_tensor.dtype()) {
-                case nvinfer1::DataType::kINT32:
-                    return static_cast<int*>(class_tensor.buffer().host())[idx * class_tensor.shape.d[1] + i];
-                case nvinfer1::DataType::kINT64:
-                    return static_cast<int>(static_cast<int64_t*>(class_tensor.buffer().host())[idx * class_tensor.shape.d[1] + i]);
-                case nvinfer1::DataType::kFLOAT:
-                    return static_cast<int>(static_cast<float*>(class_tensor.buffer().host())[idx * class_tensor.shape.d[1] + i]);
-                default:
-                    throw std::runtime_error(MAKE_ERROR_MESSAGE("OBBModel: unsupported labels dtype"));
-            }
+        auto is_integer = [](nvinfer1::DataType dt) {
+            return dt == nvinfer1::DataType::kINT32 || dt == nvinfer1::DataType::kINT64;
         };
-        float* boxes  = static_cast<float*>(box_tensor.buffer().host()) + idx * box_tensor.shape.d[1] * box_tensor.shape.d[2];
-        float* scores = static_cast<float*>(score_tensor.buffer().host()) + idx * score_tensor.shape.d[1];
+
+        if (variant == DetectVariant::YoloEnd2End) {
+            det_box_slot_ = 0;
+        } else if (variant == DetectVariant::RFDETR) {
+            for (int s = 0; s < num_outputs; ++s) {
+                const auto& ti = backend_->outputAt(s);
+                if (ti.shape.nbDims != 3) continue;
+                if (ti.shape.d[2] == 4) {
+                    det_box_slot_ = s;
+                } else if (ti.shape.d[2] > 4) {
+                    det_logit_slot_ = s;
+                }
+            }
+        } else {
+            for (int s = 0; s < num_outputs; ++s) {
+                const auto& ti = backend_->outputAt(s);
+                const auto& d  = ti.shape;
+                if (d.nbDims == 3 && d.d[2] >= 4) {
+                    det_box_slot_ = s;
+                } else if (d.nbDims == 2 && is_integer(ti.dtype())) {
+                    det_label_slot_ = s;
+                } else if (d.nbDims == 2 && ti.dtype() == nvinfer1::DataType::kFLOAT) {
+                    det_score_slot_ = s;
+                }
+            }
+        }
+
+        if (variant == DetectVariant::RFDETR) {
+            if (det_box_slot_ < 0 || det_logit_slot_ < 0) {
+                throw std::runtime_error(MAKE_ERROR_MESSAGE(
+                    "DetectModel: two-output engine but shapes do not match RF-DETR (expect [B,N,4] + [B,N,C>4]); outputs=" + shapeSummary()));
+            }
+        } else if (variant == DetectVariant::YoloEnd2End) {
+            if (det_box_slot_ < 0) {
+                throw std::runtime_error(MAKE_ERROR_MESSAGE("DetectModel: unsupported single-output layout; outputs=" + shapeSummary()));
+            }
+        } else if (det_box_slot_ < 0 || det_score_slot_ < 0 || det_label_slot_ < 0) {
+            throw std::runtime_error(MAKE_ERROR_MESSAGE("DetectModel: unsupported output layout; outputs=" + shapeSummary()));
+        }
+    }
+
+    std::string shapeSummary() {
+        std::stringstream ss;
+        for (size_t i = 0; i < backend_->numOutputs(); ++i) {
+            auto& ti = backend_->outputAt(i);
+            ss << ti.name << "[";
+            for (int d = 0; d < ti.shape.nbDims; ++d) {
+                if (d) ss << ",";
+                ss << ti.shape.d[d];
+            }
+            ss << "] ";
+        }
+        return ss.str();
+    }
+
+    // OBBModel 的后处理方法实现：EdgeCrafter / RT-DETRv2-OBB / RiO-DETR 风格
+    // 3 个输出：labels[B,N]、boxes[B,N,5](cx,cy,w,h,theta)、scores[B,N]
+    OBBRes postProcessOBBOBB(int idx) {
+        auto& class_tensor = out(obb_class_slot_);
+        auto& box_tensor   = out(obb_box_slot_);
+        auto& score_tensor = out(obb_score_slot_);
+
+        int    max_num = box_tensor.shape.d[1];
+        int    box_size = box_tensor.shape.d[2];
+        float* boxes   = static_cast<float*>(box_tensor.buffer().host()) + idx * max_num * box_size;
+        float* scores  = static_cast<float*>(score_tensor.buffer().host()) + idx * score_tensor.shape.d[1];
+        float  conf_thresh = backend_->infer_config.config.conf_thresh;
 
         OBBRes result;
-        result.num   = 0;
-        int box_size = box_tensor.shape.d[2];
-        int height   = input_tensor.shape.d[2];
-        int width    = input_tensor.shape.d[3];
-        float conf_thresh = backend_->infer_config.config.conf_thresh;
+        result.num = 0;
 
-        auto& transform = backend_->infer_config.input_shape.has_value()
-                              ? backend_->transforms.front()
-                              : backend_->transforms[idx];
+        // 带 orig_target_sizes 时 boxes 已是原图像素坐标
+        const bool pixels    = outputsInPixels();
+        int        height    = backend_->imageInput().shape.d[2];
+        int        width     = backend_->imageInput().shape.d[3];
+        auto&      transform = transformAt(idx);
 
         result.boxes.reserve(max_num);
         result.scores.reserve(max_num);
@@ -499,20 +589,26 @@ public:
             if (scores[i] <= conf_thresh) continue;
 
             int   base_index = i * box_size;
-            float cx = boxes[base_index + 0] * width;
-            float cy = boxes[base_index + 1] * height;
-            float w  = boxes[base_index + 2] * width;
-            float h  = boxes[base_index + 3] * height;
+            float cx = boxes[base_index + 0], cy = boxes[base_index + 1];
+            float w  = boxes[base_index + 2], h  = boxes[base_index + 3];
             float theta = boxes[base_index + 4];
+            if (!pixels) {
+                cx *= width;
+                cy *= height;
+                w *= width;
+                h *= height;
+            }
             float left = cx - w * 0.5f, top = cy - h * 0.5f;
             float right = cx + w * 0.5f, bottom = cy + h * 0.5f;
 
-            transform.apply(left, top, &left, &top);
-            transform.apply(right, bottom, &right, &bottom);
+            if (!pixels) {
+                transform.apply(left, top, &left, &top);
+                transform.apply(right, bottom, &right, &bottom);
+            }
 
             result.boxes.emplace_back(RotatedBox{left, top, right, bottom, theta});
             result.scores.push_back(scores[i]);
-            result.classes.push_back(label_at(i));
+            result.classes.push_back(labelAt(class_tensor, idx, i));
             ++result.num;
         }
 
@@ -522,23 +618,34 @@ public:
     // OBBModel 的后处理方法实现：TopK 风格
     // 4 个输出：nums[B]、boxes[B,N,5]（像素坐标 l,t,r,b + theta）、scores[B,N]、classes[B,N]
     OBBRes postProcessOBBOBBTopK(int idx) {
-        auto& num_tensor   = backend_->tensor_infos[1];
-        auto& box_tensor   = backend_->tensor_infos[2];
-        auto& score_tensor = backend_->tensor_infos[3];
-        auto& class_tensor = backend_->tensor_infos[4];
+        auto& num_tensor   = out(obb_num_slot_);
+        auto& box_tensor   = out(obb_box_slot_);
+        auto& score_tensor = out(obb_score_slot_);
+        auto& class_tensor = out(obb_class_slot_);
 
-        int    num     = static_cast<int*>(num_tensor.buffer().host())[idx];
-        float* boxes   = static_cast<float*>(box_tensor.buffer().host()) + idx * box_tensor.shape.d[1] * box_tensor.shape.d[2];
-        float* scores  = static_cast<float*>(score_tensor.buffer().host()) + idx * score_tensor.shape.d[1];
-        int*   classes = static_cast<int*>(class_tensor.buffer().host()) + idx * class_tensor.shape.d[1];
+        auto num_at = [&](int b) -> int {
+            switch (num_tensor.dtype()) {
+                case nvinfer1::DataType::kINT32:
+                    return static_cast<int32_t*>(num_tensor.buffer().host())[b];
+                case nvinfer1::DataType::kINT64:
+                    return static_cast<int>(static_cast<int64_t*>(num_tensor.buffer().host())[b]);
+                case nvinfer1::DataType::kFLOAT:
+                    return static_cast<int>(static_cast<float*>(num_tensor.buffer().host())[b]);
+                default:
+                    throw std::runtime_error(MAKE_ERROR_MESSAGE("OBBModel: unsupported nums dtype"));
+            }
+        };
+
+        int    num      = num_at(idx);
+        int    box_size = box_tensor.shape.d[2];
+        float* boxes    = static_cast<float*>(box_tensor.buffer().host()) + idx * box_tensor.shape.d[1] * box_size;
+        float* scores   = static_cast<float*>(score_tensor.buffer().host()) + idx * score_tensor.shape.d[1];
 
         OBBRes result;
-        result.num   = num;
-        int box_size = box_tensor.shape.d[2];
+        result.num = num;
 
-        auto& transform = backend_->infer_config.input_shape.has_value()
-                              ? backend_->transforms.front()
-                              : backend_->transforms[idx];
+        const bool pixels    = outputsInPixels();
+        auto&      transform = transformAt(idx);
 
         result.boxes.reserve(num);
         result.scores.reserve(num);
@@ -550,65 +657,78 @@ public:
             float right = boxes[base_index + 2], bottom = boxes[base_index + 3];
             float theta = boxes[base_index + 4];
 
-            transform.apply(left, top, &left, &top);
-            transform.apply(right, bottom, &right, &bottom);
+            if (!pixels) {
+                transform.apply(left, top, &left, &top);
+                transform.apply(right, bottom, &right, &bottom);
+            }
 
             result.boxes.emplace_back(RotatedBox{left, top, right, bottom, theta});
             result.scores.push_back(scores[i]);
-            result.classes.push_back(classes[i]);
+            result.classes.push_back(labelAt(class_tensor, idx, i));
         }
 
         return result;
     }
 
-    // 按输出张量数量选择 OBB 变体：3 输出 -> EdgeDETR 风格，4 输出 -> TopK 风格
+    // 按输出张量数量/形状选择 OBB 变体：3 输出 -> 归一化/像素 cxcywh+theta，4 输出 -> TopK 风格
     OBBRes postProcessOBB(int idx) {
-        int num_outputs = 0;
-        for (auto& ti : backend_->tensor_infos) {
-            if (!ti.input) ++num_outputs;
-        }
-        if (num_outputs == 3) return postProcessOBBOBB(idx);
+        resolveObbSlots();
+        if (obb_num_slot_ < 0) return postProcessOBBOBB(idx);
         return postProcessOBBOBBTopK(idx);
+    }
+
+    void resolveObbSlots() {
+        if (obb_slots_resolved_) return;
+        const int num_outputs = static_cast<int>(backend_->numOutputs());
+        auto is_integer = [](nvinfer1::DataType dt) {
+            return dt == nvinfer1::DataType::kINT32 || dt == nvinfer1::DataType::kINT64;
+        };
+
+        for (int s = 0; s < num_outputs; ++s) {
+            const auto& ti = backend_->outputAt(s);
+            const auto& d  = ti.shape;
+            if (d.nbDims == 3 && d.d[2] >= 5) {
+                obb_box_slot_ = s;
+            } else if (d.nbDims == 1 || (d.nbDims == 2 && d.d[1] == 1 && is_integer(ti.dtype()))) {
+                obb_num_slot_ = s;
+            } else if (d.nbDims == 2 && is_integer(ti.dtype())) {
+                obb_class_slot_ = s;
+            } else if (d.nbDims == 2 && ti.dtype() == nvinfer1::DataType::kFLOAT) {
+                obb_score_slot_ = s;
+            }
+        }
+
+        if (obb_box_slot_ < 0 || obb_score_slot_ < 0 || obb_class_slot_ < 0) {
+            throw std::runtime_error(MAKE_ERROR_MESSAGE("OBBModel: unsupported output layout; outputs=" + shapeSummary()));
+        }
+        obb_slots_resolved_ = true;
     }
 
     // SegmentModel 的后处理方法实现
     SegmentRes postProcessSegment(int idx) {
-        auto& input_tensor = backend_->tensor_infos[0];
-        auto& class_tensor = backend_->tensor_infos[1];
-        auto& box_tensor   = backend_->tensor_infos[2];
-        auto& score_tensor = backend_->tensor_infos[3];
-        auto& mask_tensor  = backend_->tensor_infos[4];
+        resolveSegmentSlots();
+        auto& class_tensor = out(seg_label_slot_);
+        auto& box_tensor   = out(seg_box_slot_);
+        auto& score_tensor = out(seg_score_slot_);
+        auto& mask_tensor  = out(seg_mask_slot_);
         int   mask_height  = mask_tensor.shape.d[2];
         int   mask_width   = mask_tensor.shape.d[3];
 
-        int max_num = class_tensor.shape.d[1];
-        auto label_at = [&](int i) -> int {
-            switch (class_tensor.dtype()) {
-                case nvinfer1::DataType::kINT32:
-                    return static_cast<int*>(class_tensor.buffer().host())[idx * class_tensor.shape.d[1] + i];
-                case nvinfer1::DataType::kINT64:
-                    return static_cast<int>(static_cast<int64_t*>(class_tensor.buffer().host())[idx * class_tensor.shape.d[1] + i]);
-                case nvinfer1::DataType::kFLOAT:
-                    return static_cast<int>(static_cast<float*>(class_tensor.buffer().host())[idx * class_tensor.shape.d[1] + i]);
-                default:
-                    throw std::runtime_error(MAKE_ERROR_MESSAGE("SegmentModel: unsupported labels dtype"));
-            }
-        };
-        float* boxes  = static_cast<float*>(box_tensor.buffer().host()) + idx * box_tensor.shape.d[1] * box_tensor.shape.d[2];
-        float* scores = static_cast<float*>(score_tensor.buffer().host()) + idx * score_tensor.shape.d[1];
-        float* masks  = static_cast<float*>(mask_tensor.buffer().host()) + idx * mask_tensor.shape.d[1] * mask_height * mask_width;
+        int    max_num   = box_tensor.shape.d[1];
+        int    box_size  = box_tensor.shape.d[2];
+        float* boxes     = static_cast<float*>(box_tensor.buffer().host()) + idx * max_num * box_size;
+        float* scores    = static_cast<float*>(score_tensor.buffer().host()) + idx * score_tensor.shape.d[1];
+        float* masks     = static_cast<float*>(mask_tensor.buffer().host()) + idx * mask_tensor.shape.d[1] * mask_height * mask_width;
+        float  conf_thresh = backend_->infer_config.config.conf_thresh;
+
+        // 带 orig_target_sizes 时 boxes 已是原图像素坐标
+        const bool pixels    = outputsInPixels();
+        int        height    = backend_->imageInput().shape.d[2];
+        int        width     = backend_->imageInput().shape.d[3];
+        auto&      transform = transformAt(idx);
 
         SegmentRes result;
-        result.num   = 0;
-        int box_size = box_tensor.shape.d[2];
-        int height   = input_tensor.shape.d[2];
-        int width    = input_tensor.shape.d[3];
-        float conf_thresh = backend_->infer_config.config.conf_thresh;
-
-        auto& transform = backend_->infer_config.input_shape.has_value()
-                              ? backend_->transforms.front()
-                              : backend_->transforms[idx];
-
+        result.num = 0;
         result.boxes.reserve(max_num);
         result.scores.reserve(max_num);
         result.classes.reserve(max_num);
@@ -618,15 +738,20 @@ public:
             if (scores[i] <= conf_thresh) continue;
 
             int   base_index = i * box_size;
-            float left = boxes[base_index] * width, top = boxes[base_index + 1] * height;
-            float right = boxes[base_index + 2] * width, bottom = boxes[base_index + 3] * height;
-
-            transform.apply(left, top, &left, &top);
-            transform.apply(right, bottom, &right, &bottom);
+            float left = boxes[base_index], top = boxes[base_index + 1];
+            float right = boxes[base_index + 2], bottom = boxes[base_index + 3];
+            if (!pixels) {
+                left *= width;
+                top *= height;
+                right *= width;
+                bottom *= height;
+                transform.apply(left, top, &left, &top);
+                transform.apply(right, bottom, &right, &bottom);
+            }
 
             result.boxes.emplace_back(Box{left, top, right, bottom});
             result.scores.push_back(scores[i]);
-            result.classes.push_back(label_at(i));
+            result.classes.push_back(labelAt(class_tensor, idx, i));
 
             Mask mask(mask_width, mask_height);
             // Directly copy all mask data without edge cropping
@@ -640,41 +765,55 @@ public:
         return result;
     }
 
+    void resolveSegmentSlots() {
+        if (seg_slots_resolved_) return;
+        const int num_outputs = static_cast<int>(backend_->numOutputs());
+        auto is_integer = [](nvinfer1::DataType dt) {
+            return dt == nvinfer1::DataType::kINT32 || dt == nvinfer1::DataType::kINT64;
+        };
+
+        for (int s = 0; s < num_outputs; ++s) {
+            const auto& ti = backend_->outputAt(s);
+            const auto& d  = ti.shape;
+            if (d.nbDims == 4) {
+                seg_mask_slot_ = s;
+            } else if (d.nbDims == 3 && d.d[2] >= 4) {
+                seg_box_slot_ = s;
+            } else if (d.nbDims == 2 && is_integer(ti.dtype())) {
+                seg_label_slot_ = s;
+            } else if (d.nbDims == 2 && ti.dtype() == nvinfer1::DataType::kFLOAT) {
+                seg_score_slot_ = s;
+            }
+        }
+
+        if (seg_mask_slot_ < 0 || seg_box_slot_ < 0 || seg_label_slot_ < 0 || seg_score_slot_ < 0) {
+            throw std::runtime_error(MAKE_ERROR_MESSAGE("SegmentModel: unsupported output layout; outputs=" + shapeSummary()));
+        }
+        seg_slots_resolved_ = true;
+    }
+
     // PoseModel 的后处理方法实现
     PoseRes postProcessPose(int idx) {
-        auto& input_tensor = backend_->tensor_infos[0];
-        auto& score_tensor = backend_->tensor_infos[1];
-        auto& class_tensor = backend_->tensor_infos[2];
-        auto& kpt_tensor   = backend_->tensor_infos[3];
+        resolvePoseSlots();
+        auto& score_tensor = out(pose_score_slot_);
+        auto& class_tensor = out(pose_class_slot_);
+        auto& kpt_tensor   = out(pose_kpt_slot_);
         int   nkpt         = kpt_tensor.shape.d[2];
         int   ndim         = kpt_tensor.shape.d[3];
 
-        int max_num = score_tensor.shape.d[1];
-        auto label_at = [&](int i) -> int {
-            switch (class_tensor.dtype()) {
-                case nvinfer1::DataType::kINT32:
-                    return static_cast<int*>(class_tensor.buffer().host())[idx * class_tensor.shape.d[1] + i];
-                case nvinfer1::DataType::kINT64:
-                    return static_cast<int>(static_cast<int64_t*>(class_tensor.buffer().host())[idx * class_tensor.shape.d[1] + i]);
-                case nvinfer1::DataType::kFLOAT:
-                    return static_cast<int>(static_cast<float*>(class_tensor.buffer().host())[idx * class_tensor.shape.d[1] + i]);
-                default:
-                    throw std::runtime_error(MAKE_ERROR_MESSAGE("PoseModel: unsupported labels dtype"));
-            }
-        };
-        float* scores = static_cast<float*>(score_tensor.buffer().host()) + idx * score_tensor.shape.d[1];
-        float* kpts   = static_cast<float*>(kpt_tensor.buffer().host()) + idx * kpt_tensor.shape.d[1] * nkpt * ndim;
+        int    max_num = score_tensor.shape.d[1];
+        float* scores  = static_cast<float*>(score_tensor.buffer().host()) + idx * score_tensor.shape.d[1];
+        float* kpts    = static_cast<float*>(kpt_tensor.buffer().host()) + idx * kpt_tensor.shape.d[1] * nkpt * ndim;
+        float  conf_thresh = backend_->infer_config.config.conf_thresh;
+
+        // 带 orig_target_sizes 时关键点已是原图像素坐标
+        const bool pixels    = outputsInPixels();
+        int        height    = backend_->imageInput().shape.d[2];
+        int        width     = backend_->imageInput().shape.d[3];
+        auto&      transform = transformAt(idx);
 
         PoseRes result;
-        result.num   = 0;
-        int height   = input_tensor.shape.d[2];
-        int width    = input_tensor.shape.d[3];
-        float conf_thresh = backend_->infer_config.config.conf_thresh;
-
-        auto& transform = backend_->infer_config.input_shape.has_value()
-                              ? backend_->transforms.front()
-                              : backend_->transforms[idx];
-
+        result.num = 0;
         result.boxes.reserve(max_num);
         result.scores.reserve(max_num);
         result.classes.reserve(max_num);
@@ -686,9 +825,13 @@ public:
             keypoints.reserve(nkpt);
             float left = 0.0f, top = 0.0f, right = 0.0f, bottom = 0.0f;
             for (int j = 0; j < nkpt; ++j) {
-                float x = kpts[i * nkpt * ndim + j * ndim] * width;
-                float y = kpts[i * nkpt * ndim + j * ndim + 1] * height;
-                transform.apply(x, y, &x, &y);
+                float x = kpts[i * nkpt * ndim + j * ndim];
+                float y = kpts[i * nkpt * ndim + j * ndim + 1];
+                if (!pixels) {
+                    x *= width;
+                    y *= height;
+                    transform.apply(x, y, &x, &y);
+                }
 
                 if (j == 0) {
                     left = right = x;
@@ -704,11 +847,36 @@ public:
 
             result.boxes.emplace_back(Box{left, top, right, bottom});
             result.scores.push_back(scores[i]);
-            result.classes.push_back(label_at(i));
+            result.classes.push_back(labelAt(class_tensor, idx, i));
             result.kpts.emplace_back(std::move(keypoints));
             ++result.num;
         }
         return result;
+    }
+
+    void resolvePoseSlots() {
+        if (pose_slots_resolved_) return;
+        const int num_outputs = static_cast<int>(backend_->numOutputs());
+        auto is_integer = [](nvinfer1::DataType dt) {
+            return dt == nvinfer1::DataType::kINT32 || dt == nvinfer1::DataType::kINT64;
+        };
+
+        for (int s = 0; s < num_outputs; ++s) {
+            const auto& ti = backend_->outputAt(s);
+            const auto& d  = ti.shape;
+            if (d.nbDims == 4) {
+                pose_kpt_slot_ = s;
+            } else if (d.nbDims == 2 && is_integer(ti.dtype())) {
+                pose_class_slot_ = s;
+            } else if (d.nbDims == 2 && ti.dtype() == nvinfer1::DataType::kFLOAT) {
+                pose_score_slot_ = s;
+            }
+        }
+
+        if (pose_kpt_slot_ < 0 || pose_class_slot_ < 0 || pose_score_slot_ < 0) {
+            throw std::runtime_error(MAKE_ERROR_MESSAGE("PoseModel: unsupported output layout; outputs=" + shapeSummary()));
+        }
+        pose_slots_resolved_ = true;
     }
 
 private:
@@ -717,6 +885,18 @@ private:
     std::unique_ptr<GpuTimer>   infer_gpu_trace_;   // < GPU推理计时器
     std::unique_ptr<CpuTimer>   infer_cpu_trace_;   // < CPU推理计时器
     DetectVariant               detect_variant_resolved_{DetectVariant::Auto};  // < 缓存的检测变体（Auto 表示尚未解析）
+
+    // 输出槽位（相对 backend_->outputAt()，引擎输出顺序不保证固定）
+    int det_label_slot_{-1}, det_box_slot_{-1}, det_score_slot_{-1}, det_logit_slot_{-1};
+
+    bool obb_slots_resolved_{false};
+    int  obb_box_slot_{-1}, obb_score_slot_{-1}, obb_num_slot_{-1}, obb_class_slot_{-1};
+
+    bool seg_slots_resolved_{false};
+    int  seg_label_slot_{-1}, seg_box_slot_{-1}, seg_score_slot_{-1}, seg_mask_slot_{-1};
+
+    bool pose_slots_resolved_{false};
+    int  pose_score_slot_{-1}, pose_class_slot_{-1}, pose_kpt_slot_{-1};
 };
 
 BaseModel::BaseModel()  = default;

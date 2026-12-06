@@ -139,9 +139,10 @@ function(configure_cuda_trt_target target)
         ${TRT_LIB_DIR}
     )
 
-    # 添加链接库
+    # 添加链接库（CMAKE_DL_LIBS 为插件动态加载提供 dlopen/dlsym）
     target_link_libraries(${target} PRIVATE
         CUDA::cudart
+        ${CMAKE_DL_LIBS}
         ${TRT_LIBS}
     )
 

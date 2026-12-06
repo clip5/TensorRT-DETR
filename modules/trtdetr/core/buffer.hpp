@@ -65,7 +65,13 @@ public:
 
     /// 按 bytes_ 分配内存（重复调用会先释放旧内存）
     void allocate(size_t bytes) {
-        if (bytes == bytes_ && host_ != nullptr) return;  // 已满足，避免反复分配
+        if (bytes == 0) {
+            release();
+            return;
+        }
+        // Device 策略只有 device_ 视图（host_ 恒为空），这里必须同时判断 device_，
+        // 否则动态推理每帧都会重复 cudaMalloc。
+        if (bytes == bytes_ && (host_ != nullptr || device_ != nullptr)) return;
         release();
         bytes_ = bytes;
         switch (type_) {

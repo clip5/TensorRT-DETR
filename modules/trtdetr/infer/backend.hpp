@@ -48,11 +48,24 @@ public:
 
     cudaStream_t            stream;        // < CUDA 流
     InferConfig             infer_config;  // < 推理选项
-    std::vector<TensorInfo> tensor_infos;  // < IO 张量信息（[0] 恒为输入）
+    std::vector<TensorInfo> tensor_infos;  // < IO 张量信息（按引擎枚举顺序，输入不保证在 [0]）
     std::vector<Transform>  transforms;    // < 每个批次位的坐标变换
-    int4                    min_shape;     // < 动态引擎的最小 profile (batch, C, H, W)
-    int4                    max_shape;     // < 最大 profile / 静态 shape (x=batch, y=C, z=H, w=W)
-    bool                    dynamic;       // < 引擎是否为动态 batch/shape
+    int4                    min_shape = make_int4(0, 0, 0, 0);  // < 动态引擎的最小 profile (batch, C, H, W)
+    int4                    max_shape = make_int4(0, 0, 0, 0);  // < 最大 profile / 静态 shape (x=batch, y=C, z=H, w=W)
+    bool                    dynamic = false;                    // < 引擎是否为动态 batch/shape
+
+    // 多输入引擎（如 RT-DETR/D-FINE/DEIM 的 images + orig_target_sizes）：
+    // image_input_index_ 指向 4D 图像输入，aux_input_indices_ 存放其余辅助输入，
+    // output_indices_ 存放所有输出张量在 tensor_infos 中的下标。
+    int              image_input_index_ = -1;
+    std::vector<int> aux_input_indices_;
+    std::vector<int> output_indices_;
+    bool             has_orig_size_input_ = false;
+
+    TensorInfo& imageInput() { return tensor_infos[image_input_index_]; }
+    TensorInfo& outputAt(size_t i) { return tensor_infos[output_indices_[i]]; }
+    size_t      numOutputs() const { return output_indices_.size(); }
+    bool        hasAuxInputs() const { return !aux_input_indices_.empty(); }
 
 private:
     /// 枚举 IO 张量，填充 tensor_infos 与 min/max_shape、dynamic 标志
@@ -77,13 +90,17 @@ private:
     void letterboxOne(const void* src, int src_cols, int src_rows, size_t src_pitch,
                       int batch_idx, const Transform& tf, cudaStream_t stream);
 
+    /// 把每张原图尺寸写入辅助输入（orig_target_sizes 等）的主机缓冲
+    void fillAuxInputs(const std::vector<Image>& inputs);
+
     std::unique_ptr<TRTManager> manager_;  // < 引擎三件套
     CudaGraph        graph_;               // < 静态引擎的推理图
     Buffer           staging_;             // < CPU 输入 staging（Pinned/Mapped/Managed）
-    MemoryType       staging_type_;        // < staging 缓冲策略
-    bool             zero_copy_;           // < 集成显卡零拷贝支持
-    size_t           fixed_input_bytes_;   // < input_shape 固定时单张图像字节数
-    int              plane_floats_;        // < 单批模型输入元素数 C*H*W
+    MemoryType       staging_type_ = MemoryType::Pinned;  // < staging 缓冲策略
+    bool             zero_copy_ = false;   // < 集成显卡零拷贝支持
+    bool             graph_has_memcpy_ = false;  // < 捕获图中是否包含 staging->device 拷贝节点
+    size_t           fixed_input_bytes_ = 0;     // < input_shape 固定时单张图像字节数
+    int              plane_floats_ = 0;          // < 单批模型输入元素数 C*H*W
 };
 
 }  // namespace trtdetr

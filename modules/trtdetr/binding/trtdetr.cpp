@@ -218,7 +218,8 @@ void bindOptionModule(py::module& m) {
         .value("Auto",        trtdetr::DetectVariant::Auto,        "Auto-detect (default).")
         .value("EdgeDETR",    trtdetr::DetectVariant::EdgeDETR,    "3 outputs: labels/boxes/scores, boxes are normalized xyxy.")
         .value("RFDETR",      trtdetr::DetectVariant::RFDETR,      "2 outputs: pred_boxes (normalized cxcywh) + logits (raw logits).")
-        .value("YoloEnd2End", trtdetr::DetectVariant::YoloEnd2End, "1 output [B,N,6] with xyxy (model input pixels) + score + class.");
+        .value("YoloEnd2End", trtdetr::DetectVariant::YoloEnd2End, "1 output [B,N,6] with xyxy (model input pixels) + score + class.")
+        .value("DETRDeploy",  trtdetr::DetectVariant::DETRDeploy,  "3 outputs (labels/boxes/scores) from official RT-DETR/D-FINE/DEIM exports; boxes are original-image pixels (images + orig_target_sizes input).");
 
     py::class_<trtdetr::InferOption>(m, "InferOption",
         "A class to configure advanced inference options for trtdetr models, controlling device selection, performance monitoring, and image preprocessing.")

@@ -7,12 +7,31 @@
  */
 
 #include <algorithm>
+#include <cctype>
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
 
 #include "backend.hpp"
 
 namespace trtdetr {
+
+namespace {
+
+/// 大小写不敏感的子串匹配，用于识别 images / orig_target_sizes 等张量名
+bool containsNoCase(const std::string& s, const char* sub) {
+    std::string lowered;
+    lowered.reserve(s.size());
+    for (char c : s) lowered.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    return lowered.find(sub) != std::string::npos;
+}
+
+bool looksLikeOrigSize(const std::string& name, const nvinfer1::Dims& dims) {
+    if (containsNoCase(name, "orig") || containsNoCase(name, "size")) return true;
+    return dims.nbDims == 2 && dims.d[1] == 2;
+}
+
+}  // namespace
 
 TrtBackend::TrtBackend(const std::string& trt_engine_file, const InferConfig& infer_config)
     : infer_config(infer_config) {
@@ -28,12 +47,27 @@ TrtBackend::TrtBackend(const std::string& trt_engine_file, const InferConfig& in
     std::string engine_blob;
     ReadBinaryFromFile(trt_engine_file, &engine_blob);
 
+    // 自定义插件库（如 GTR 的 libgla_plugin.so）必须在引擎反序列化前注册；
+    // 多个路径用冒号分隔，由 TRTDETR_PLUGIN_PATH 环境变量提供
+    if (const char* plugin_paths = std::getenv("TRTDETR_PLUGIN_PATH")) {
+        std::string paths(plugin_paths);
+        size_t start = 0;
+        while (start <= paths.size()) {
+            size_t end = paths.find(':', start);
+            std::string p = paths.substr(start, end == std::string::npos ? std::string::npos : end - start);
+            if (!p.empty()) loadPluginLibrary(p);
+            if (end == std::string::npos) break;
+            start = end + 1;
+        }
+    }
+
     manager_ = std::make_unique<TRTManager>();
     manager_->initialize(engine_blob.data(), engine_blob.size());
 
     queryTensors();
     setupBuffers();
 
+    // 静态引擎（含 orig_target_sizes 等辅助输入）统一录图；动态 shape 无法固定图
     if (!dynamic) captureGraph();
 }
 
@@ -57,46 +91,115 @@ std::unique_ptr<TrtBackend> TrtBackend::clone() {
 }
 
 TrtBackend::~TrtBackend() {
-    if (stream) checkCuda(cudaStreamDestroy(stream), "cudaStreamDestroy");
+    if (stream) cudaStreamDestroy(stream);  // 析构中不抛异常
 }
 
 void TrtBackend::queryTensors() {
     tensor_infos.clear();
+    aux_input_indices_.clear();
+    output_indices_.clear();
+    image_input_index_ = -1;
+    has_orig_size_input_ = false;
     dynamic = false;
+    min_shape = make_int4(0, 0, 0, 0);
+    max_shape = make_int4(0, 0, 0, 0);
+
+    struct IO {
+        std::string        name;
+        nvinfer1::Dims     shape;
+        nvinfer1::DataType dtype;
+        bool               input;
+    };
 
     const int count = manager_->getNbIOTensors();
+    std::vector<IO> ios;
+    ios.reserve(count);
     for (int i = 0; i < count; ++i) {
         const std::string name = manager_->getIOTensorName(i);
-        nvinfer1::Dims shape = manager_->getTensorShape(name.c_str());
-        const nvinfer1::DataType dtype = manager_->getTensorDataType(name.c_str());
-        const bool is_input =
-            manager_->getTensorIOMode(name.c_str()) == nvinfer1::TensorIOMode::kINPUT;
+        ios.push_back({name, manager_->getTensorShape(name.c_str()),
+                       manager_->getTensorDataType(name.c_str()),
+                       manager_->getTensorIOMode(name.c_str()) == nvinfer1::TensorIOMode::kINPUT});
+    }
 
-        if (is_input) {
-            // 任一维为 -1 即动态引擎，取 profile 的 MIN/MAX 作为运行范围
-            dynamic = std::any_of(shape.d, shape.d + shape.nbDims,
-                                  [](int v) { return v == -1; });
-            if (dynamic) {
-                const nvinfer1::Dims min_dims =
-                    manager_->getProfileShape(name.c_str(), 0, nvinfer1::OptProfileSelector::kMIN);
-                min_shape = make_int4(min_dims.d[0], min_dims.d[1], min_dims.d[2], min_dims.d[3]);
-                shape = manager_->getProfileShape(name.c_str(), 0, nvinfer1::OptProfileSelector::kMAX);
+    // 图像输入：优先 4D 且通道为 3，其次名字含 image/input，最后第一个 4D 输入。
+    // 官方 RT-DETR/D-FINE/DEIM 引擎还带有 orig_target_sizes 等辅助输入，不能假定输入都在 [0]。
+    int first_input = -1, first_4d = -1, named_image = -1;
+    for (int i = 0; i < count; ++i) {
+        if (!ios[i].input) continue;
+        if (first_input < 0) first_input = i;
+        const nvinfer1::Dims& d = ios[i].shape;
+        if (d.nbDims != 4) continue;
+        if (first_4d < 0) first_4d = i;
+        if (d.d[1] == 3) {
+            image_input_index_ = i;
+            break;
+        }
+        if (named_image < 0 &&
+            (containsNoCase(ios[i].name, "image") || containsNoCase(ios[i].name, "input"))) {
+            named_image = i;
+        }
+    }
+    if (image_input_index_ < 0) {
+        image_input_index_ = named_image >= 0 ? named_image : (first_4d >= 0 ? first_4d : first_input);
+    }
+    if (image_input_index_ < 0) {
+        throw std::runtime_error("Engine has no input tensors");
+    }
+    if (ios[image_input_index_].shape.nbDims != 4) {
+        throw std::runtime_error("Image input tensor must be 4D NCHW: " + ios[image_input_index_].name);
+    }
+
+    // 图像输入：任一维为 -1 即动态引擎，取 profile 的 MIN/MAX 作为运行范围
+    nvinfer1::Dims image_shape = ios[image_input_index_].shape;
+    if (std::any_of(image_shape.d, image_shape.d + image_shape.nbDims, [](int v) { return v == -1; })) {
+        dynamic = true;
+        const std::string& name = ios[image_input_index_].name;
+        const nvinfer1::Dims min_dims =
+            manager_->getProfileShape(name.c_str(), 0, nvinfer1::OptProfileSelector::kMIN);
+        image_shape =
+            manager_->getProfileShape(name.c_str(), 0, nvinfer1::OptProfileSelector::kMAX);
+        if (min_dims.nbDims == 4) {
+            min_shape = make_int4(min_dims.d[0], min_dims.d[1], min_dims.d[2], min_dims.d[3]);
+        }
+    }
+    max_shape = make_int4(image_shape.d[0], image_shape.d[1], image_shape.d[2], image_shape.d[3]);
+
+    for (int i = 0; i < count; ++i) {
+        const IO& io = ios[i];
+        nvinfer1::Dims shape = io.shape;
+
+        if (io.input && i != image_input_index_) {
+            aux_input_indices_.push_back(static_cast<int>(tensor_infos.size()));
+            // orig_target_sizes 等辅助输入：按图像批次广播
+            if (looksLikeOrigSize(io.name, io.shape)) has_orig_size_input_ = true;
+            if (std::any_of(shape.d, shape.d + shape.nbDims, [](int v) { return v == -1; })) {
+                dynamic = true;
+                shape = manager_->getProfileShape(io.name.c_str(), 0, nvinfer1::OptProfileSelector::kMAX);
             }
-            max_shape = make_int4(shape.d[0], shape.d[1], shape.d[2], shape.d[3]);
-        } else if (dynamic) {
+            if (shape.nbDims >= 1 && max_shape.x > 0) shape.d[0] = max_shape.x;
+        } else if (!io.input) {
+            output_indices_.push_back(static_cast<int>(tensor_infos.size()));
             // 输出张量的 batch 维随输入变化，先按 MAX 预分配
-            shape.d[0] = max_shape.x;
+            if (dynamic && shape.nbDims >= 1) shape.d[0] = max_shape.x;
+        } else {
+            shape = image_shape;
         }
 
-        // 输入用 Device 显存（数据由 kernel 写入）；输出按 staging 策略
-        tensor_infos.emplace_back(name, shape, dtype, is_input,
-                                  is_input ? MemoryType::Device : staging_type_);
+        // 输入用 Device 显存（数据由 kernel 写入）；输出与辅助输入按 staging 策略
+        const bool is_image_input = io.input && i == image_input_index_;
+        tensor_infos.emplace_back(io.name, shape, io.dtype, io.input,
+                                  is_image_input ? MemoryType::Device : staging_type_);
+    }
+
+    if (output_indices_.empty()) {
+        throw std::runtime_error("Engine has no output tensors");
     }
 }
 
 void TrtBackend::setupBuffers() {
     transforms.clear();
     plane_floats_ = max_shape.y * max_shape.z * max_shape.w;
+    graph_has_memcpy_ = (staging_type_ == MemoryType::Pinned);
 
     if (infer_config.input_shape.has_value()) {
         // 用户固定了输入分辨率：所有图像同尺寸，单张字节数固定
@@ -109,8 +212,8 @@ void TrtBackend::setupBuffers() {
     } else {
         // 输入分辨率可变：每个批次位一个 Transform；动态引擎按需分配 staging
         transforms.resize(max_shape.x);
-        if (!dynamic) staging_.allocate(max_shape.x * static_cast<size_t>(max_shape.y) *
-                                        max_shape.w * max_shape.z);
+        fixed_input_bytes_ = static_cast<size_t>(plane_floats_);
+        if (!dynamic) staging_.allocate(max_shape.x * fixed_input_bytes_);
     }
 }
 
@@ -139,7 +242,7 @@ void TrtBackend::captureGraph() {
     // 预处理段：固定分辨率走批量 kernel（单节点），否则逐张录一个 kernel 节点
     if (fixed_shape && !infer_config.cuda_mem) {
         cudaMultiLetterbox(staging_.device(), src_w, src_h, static_cast<size_t>(src_w) * max_shape.y,
-                           tensor_infos.front().buffer().device(), max_shape.w, max_shape.z,
+                           imageInput().buffer().device(), max_shape.w, max_shape.z,
                            transforms.front().meta, infer_config.config, max_shape.x, stream);
     } else {
         for (int idx = 0; idx < max_shape.x; ++idx) {
@@ -147,9 +250,17 @@ void TrtBackend::captureGraph() {
                                       ? nullptr  // cuda_mem 时源指针留待每帧更新
                                       : static_cast<const uint8_t*>(staging_.device()) +
                                             idx * fixed_input_bytes_;
+            // 可变分辨率下每张图有独立的 Transform；固定分辨率/显存输入共用一个
+            const Transform& tf = (fixed_shape || infer_config.cuda_mem) ? transforms.front() : transforms[idx];
             letterboxOne(src_ptr, src_w, src_h, static_cast<size_t>(src_w) * max_shape.y,
-                         idx, transforms.front(), stream);
+                         idx, tf, stream);
         }
+    }
+
+    // 辅助输入段：Pinned 策略下录成 memcpy 节点（每帧改 host 内容即可），
+    // Managed/Mapped 为空操作。放在推理段之前保证 TRT 节点读到本帧尺寸。
+    for (int idx : aux_input_indices_) {
+        tensor_infos[idx].buffer().hostToDevice(stream);
     }
 
     // 推理段
@@ -190,7 +301,7 @@ void TrtBackend::inferWithGraph(const std::vector<Image>& inputs) {
         // 显存输入：逐张更新 letterbox kernel 的源指针参数
         for (int idx = 0; idx < num; ++idx) {
             transforms.front().update(inputs[idx].width, inputs[idx].height, max_shape.w, max_shape.z);
-            float* dst = static_cast<float*>(tensor_infos.front().buffer().device()) + idx * plane_floats_;
+            float* dst = static_cast<float*>(imageInput().buffer().device()) + idx * plane_floats_;
             // cudaGraphExecKernelNodeSetParams 要求参数地址可写，Image 字段为 const，拷贝到局部变量
             const void* src_ptr = inputs[idx].ptr;
             int src_w = inputs[idx].width;
@@ -215,10 +326,12 @@ void TrtBackend::inferWithGraph(const std::vector<Image>& inputs) {
             graph_.updateMemcpyNodeParams(0, staging_.host(), staging_.device(), packed);
         }
 
+        // 有 memcpy 节点时 kernel 从节点 1 开始，否则从 0 开始
+        const int kernel_offset = graph_has_memcpy_ ? 1 : 0;
         uint8_t* dev_base = static_cast<uint8_t*>(staging_.device());
         for (int idx = 0; idx < num; ++idx) {
             transforms[idx].update(inputs[idx].width, inputs[idx].height, max_shape.w, max_shape.z);
-            float* dst = static_cast<float*>(tensor_infos.front().buffer().device()) + idx * plane_floats_;
+            float* dst = static_cast<float*>(imageInput().buffer().device()) + idx * plane_floats_;
             void* src = dev_base;
             dev_base += static_cast<size_t>(row_bytes[idx]) * inputs[idx].height;
 
@@ -233,9 +346,12 @@ void TrtBackend::inferWithGraph(const std::vector<Image>& inputs) {
 
             void* kernelParams[] = {
                 &src, &src_w, &src_h, &src_pitch, &dst, &dst_w, &dst_h, &meta, &cfg};
-            graph_.updateKernelNodeParams(idx + 1, kernelParams);  // +1 跳过 memcpy 节点
+            graph_.updateKernelNodeParams(idx + kernel_offset, kernelParams);
         }
     }
+
+    // 尺寸输入每帧不同，先写 host 缓冲；Pinned 策略由图中 memcpy 节点上传
+    fillAuxInputs(inputs);
 
     graph_.launch(stream);
     checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize(infer)");
@@ -243,16 +359,25 @@ void TrtBackend::inferWithGraph(const std::vector<Image>& inputs) {
 
 void TrtBackend::inferDirect(const std::vector<Image>& inputs) {
     const int num = static_cast<int>(inputs.size());
-    if (num < min_shape.x || num > max_shape.x) {
+    const int batch_min = dynamic ? std::max(1, min_shape.x) : max_shape.x;
+    if (num < batch_min || num > max_shape.x) {
         throw std::invalid_argument("Number of inputs out of range");
     }
 
-    // 更新各张量 batch 维并重新设定 shape / 地址
+    // 动态引擎：按实际 batch 更新 shape / 地址；静态引擎（可能带辅助输入）只重设地址
     for (auto& info : tensor_infos) {
-        info.shape.d[0] = num;
-        info.update();
+        if (dynamic) {
+            info.shape.d[0] = num;
+            info.update();
+        }
         manager_->setTensorAddress(info.name.c_str(), info.buffer().device());
-        if (info.input) manager_->setInputShape(info.name.c_str(), info.shape);
+        if (dynamic && info.input) manager_->setInputShape(info.name.c_str(), info.shape);
+    }
+
+    // orig_target_sizes 等辅助输入按图像尺寸填充并上传
+    fillAuxInputs(inputs);
+    for (int idx : aux_input_indices_) {
+        tensor_infos[idx].buffer().hostToDevice(stream);
     }
 
     const bool fixed_shape = infer_config.input_shape.has_value();
@@ -296,6 +421,41 @@ void TrtBackend::inferDirect(const std::vector<Image>& inputs) {
     checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize(infer)");
 }
 
+void TrtBackend::fillAuxInputs(const std::vector<Image>& inputs) {
+    for (int idx : aux_input_indices_) {
+        TensorInfo& info = tensor_infos[idx];
+        const nvinfer1::Dims& shape = info.shape;
+        // 只识别 (W,H) 形式的尺寸输入；其它辅助输入保持调用方写入的内容
+        if (shape.nbDims != 2 || shape.d[1] != 2) continue;
+
+        uint8_t* dst = static_cast<uint8_t*>(info.buffer().host());
+        if (!dst) continue;
+        const int batch = static_cast<int>(inputs.size());
+        switch (info.dtype()) {
+            case nvinfer1::DataType::kINT64:
+                for (int b = 0; b < batch; ++b) {
+                    reinterpret_cast<int64_t*>(dst)[b * 2 + 0] = inputs[b].width;
+                    reinterpret_cast<int64_t*>(dst)[b * 2 + 1] = inputs[b].height;
+                }
+                break;
+            case nvinfer1::DataType::kINT32:
+                for (int b = 0; b < batch; ++b) {
+                    reinterpret_cast<int32_t*>(dst)[b * 2 + 0] = inputs[b].width;
+                    reinterpret_cast<int32_t*>(dst)[b * 2 + 1] = inputs[b].height;
+                }
+                break;
+            case nvinfer1::DataType::kFLOAT:
+                for (int b = 0; b < batch; ++b) {
+                    reinterpret_cast<float*>(dst)[b * 2 + 0] = static_cast<float>(inputs[b].width);
+                    reinterpret_cast<float*>(dst)[b * 2 + 1] = static_cast<float>(inputs[b].height);
+                }
+                break;
+            default:
+                break;
+        }
+    }
+}
+
 std::vector<int> TrtBackend::packImages(const std::vector<Image>& inputs) {
     // row_bytes 返回单行字节数；整图字节数 = row_bytes * height
     std::vector<int> row_bytes(inputs.size());
@@ -316,13 +476,14 @@ std::vector<int> TrtBackend::packImages(const std::vector<Image>& inputs) {
 
 void TrtBackend::letterboxOne(const void* src, int src_cols, int src_rows, size_t src_pitch,
                               int batch_idx, const Transform& tf, cudaStream_t cuda_stream) {
-    float* dst = static_cast<float*>(tensor_infos.front().buffer().device()) + batch_idx * plane_floats_;
+    float* dst = static_cast<float*>(imageInput().buffer().device()) + batch_idx * plane_floats_;
     cudaLetterbox(src, src_cols, src_rows, src_pitch, dst, max_shape.w, max_shape.z,
                   tf.meta, infer_config.config, cuda_stream);
 }
 
 void TrtBackend::infer(const std::vector<Image>& inputs) {
     checkCuda(cudaSetDevice(infer_config.device_id), "cudaSetDevice");
+    // 静态引擎（含辅助输入）走图重放；动态 shape 只能按帧设定 shape 后直接 enqueue
     if (dynamic) {
         inferDirect(inputs);
     } else {

@@ -11,6 +11,7 @@
 #include <NvInferPlugin.h>
 
 #include <cuda_runtime.h>
+#include <dlfcn.h>
 
 #include <memory>
 #include <stdexcept>
@@ -151,6 +152,22 @@ private:
     cudaGraphExec_t            exec_  = nullptr;
     std::vector<cudaGraphNode_t> nodes_;
 };
+
+// ---------------------------------------------------------------------------
+// loadPluginLibrary: 加载自定义 TRT 插件动态库（如 GTR 的 libgla_plugin.so）
+//
+// dlopen 后库内的 REGISTER_TENSORRT_CREATOR 静态注册逻辑会把插件 Creator
+// 注册到全局 PluginRegistry，必须在反序列化引用该插件的 engine 之前调用。
+// 重复加载同一 so 是安全的（dlopen 引用计数幂等）。
+// ---------------------------------------------------------------------------
+inline void loadPluginLibrary(const std::string& path) {
+    void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL);
+    if (handle == nullptr) {
+        const char* err = dlerror();
+        throw std::runtime_error("loadPluginLibrary: dlopen failed for " + path +
+                                 (err ? std::string(": ") + err : std::string()));
+    }
+}
 
 // ---------------------------------------------------------------------------
 // TRTManager: 持有 runtime / engine / context 三件套，封装推理调用

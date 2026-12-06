@@ -8,13 +8,14 @@
 | --- | --- | --- | --- |
 | RF-DETR | [roboflow/rf-detr](https://github.com/roboflow/rf-detr) | 直接使用官方脚本导出 ONNX，`trtexec` 构建 engine | 否，见[第一节](#一直接使用-trtexec-转换的模型) |
 | YOLOv26 / YOLO26 | [ultralytics/ultralytics](https://github.com/ultralytics/ultralytics) | 直接使用官方脚本导出 ONNX，`trtexec` 构建 engine | 否，见[第一节](#一直接使用-trtexec-转换的模型) |
-| RT-DETR | [lyuwenyu/RT-DETR](https://github.com/lyuwenyu/RT-DETR) | 需去除 `orig_target_sizes` 输入后再导出 | 是，见[第二节](#二需要参考-export_onnxpy-转换的模型) |
-| D-FINE | [Peterande/D-FINE](https://github.com/Peterande/D-FINE) | 同上 | 是，见[第二节](#二需要参考-export_onnxpy-转换的模型) |
-| DEIM / DEIMv2 | [ShihuaHuang95/DEIM](https://github.com/ShihuaHuang95/DEIM) | 同上 | 是，见[第二节](#二需要参考-export_onnxpy-转换的模型) |
-| EdgeCrafter | [Intellindust-AI-Lab/EdgeCrafter](https://github.com/Intellindust-AI-Lab/EdgeCrafter) | 同上 | 是，见[第二节](#二需要参考-export_onnxpy-转换的模型) |
+| RT-DETR | [lyuwenyu/RT-DETR](https://github.com/lyuwenyu/RT-DETR) | 官方双输入（`images` + `orig_target_sizes`）ONNX 可直接转换 | 否（可选），见[第二节](#二官方双输入模型推荐)与[第三节](#三可选转为单输入模型) |
+| D-FINE | [Peterande/D-FINE](https://github.com/Peterande/D-FINE) | 同上 | 否（可选） |
+| DEIM / DEIMv2 | [ShihuaHuang95/DEIM](https://github.com/ShihuaHuang95/DEIM) | 同上 | 否（可选） |
+| LW-DETR | [Atten4Vis/LW-DETR](https://github.com/Atten4Vis/LW-DETR) | 同上 | 否（可选） |
+| EdgeCrafter | [Intellindust-AI-Lab/EdgeCrafter](https://github.com/Intellindust-AI-Lab/EdgeCrafter) | 官方导出可直接转换；也可用 `export_onnx.py` 固定尺寸 | 否（可选） |
 | RiO-DETR (OBB) | [RicePasteM/RiO-DETR](https://github.com/RicePasteM/RiO-DETR) | 官方 ONNX 即单输入 `labels/boxes/scores` 三输出，`trtexec` 直接转换 | 否，见[第一节](#一直接使用-trtexec-转换的模型) |
 
-> 判定原则：**ONNX 只有 `images` 一个输入且输出为 `labels/boxes/scores`** 的模型属于第一类，可直接 `trtexec`；若官方导出脚本会额外把 `orig_target_sizes` 送进 postprocessor，则属于第二类，需要用本目录的 `export_onnx.py` 去掉该输入。
+> 判定原则：**ONNX 只有 `images` 一个输入且输出为 `labels/boxes/scores`** 的模型属于第一类，可直接 `trtexec`；若官方导出脚本会额外把 `orig_target_sizes` 送进 postprocessor，则输出框已是**原图像素坐标**，本项目也能直接加载（`DetectVariant::DETRDeploy`，Auto 会自动识别），无需再裁剪输入。
 
 ## 一、直接使用 trtexec 转换的模型
 
@@ -56,13 +57,35 @@ trtexec \
 
 推理时用 `OBBModel`（C++）或 `TRTDETR(task="obb")`（Python），标签文件使用 DOTA 的 15 类（本仓库 `assets/labels/DOTAv1.txt`），测试图 `assets/images/P0173.jpg`。
 
-## 二、需要参考 `export_onnx.py` 转换的模型
+## 二、官方双输入模型（推荐）
 
-**适用模型**：RT-DETR、D-FINE、DEIM / DEIMv2、EdgeCrafter 等基于 DETR 结构的模型（含但不限于以上四类）。
+**适用模型**：RT-DETR、D-FINE、DEIM / DEIMv2、LW-DETR、EdgeCrafter 等官方导出脚本会产生 `images` + `orig_target_sizes` 两个输入的模型。
 
-这些模型的官方导出脚本默认会把 **原图尺寸 `orig_target_sizes`** 作为第二个输入送入 postprocessor。这会导致 ONNX 有两个输入，与本项目 C++/Python 推理管线（只喂入 `images`）不兼容。
+本项目已原生支持这类引擎：后端会识别 4D 图像输入与 `orig_target_sizes` 辅助输入，每帧按图像实际宽高填充 `(W, H)`；后处理直接使用模型输出的**原图像素坐标**，无需再做 letterbox 反变换。
 
-因此本目录提供了 [`export_onnx.py`](export_onnx.py)：把 postprocessor 中的 `orig_target_sizes` 固定为 `[1.0, 1.0]`（相当于不做原图坐标反变换），由本项目在推理时通过 letterbox 的 `Transform` 自行映射回原图坐标。
+```bash
+trtexec \
+  --onnx=model.onnx \
+  --saveEngine=model.engine \
+  --fp16 \
+  --memPoolSize=workspace:4096
+```
+
+推理时 `DetectVariant::Auto` 会识别出 `DETRDeploy` 布局；若引擎的输入/输出命名不标准，也可显式指定：
+
+```cpp
+option.setDetectVariant(DetectVariant::DETRDeploy);  // C++
+```
+
+```python
+TRTDETR(..., task="detect", detect_variant="detrdeploy")  # Python，亦可用 rtdetr/dfine/deim/deimv2/lwdetr
+```
+
+> 注意：静态 shape 的双输入引擎仍会录制 CUDA Graph，`orig_target_sizes` 的 H2D 拷贝也在图内，每帧只改写 host 端 `(W,H)`；只有动态 shape 引擎才走逐帧 `inferDirect`。预处理仍由 GPU letterbox 完成。
+
+## 三、可选：转为单输入模型
+
+如果希望复用固定分辨率/CUDA Graph 路径，也可以使用本目录的 [`export_onnx.py`](export_onnx.py) 把 postprocessor 中的 `orig_target_sizes` 固定为 `[1.0, 1.0]`（相当于不做原图坐标反变换），导出单输入 ONNX，再由本项目在推理时通过 letterbox 的 `Transform` 映射回原图坐标。
 
 使用步骤：
 

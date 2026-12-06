@@ -108,6 +108,8 @@ With `BUILD_PYTHON=ON`, the build generates `dist/trtdetr-*.whl`
 
 The models supported by this project are mainly converted from [EdgeCrafter](https://github.com/Intellindust-AI-Lab/EdgeCrafter). The Python export flow in EdgeCrafter has been partially modified for model conversion; see [assets/export_onnx.py](assets/export_onnx.py). The exported ONNX keeps only the image input `images` and does not require extra inputs such as the original image size.
 
+Official dual-input engines from [RT-DETR](https://github.com/lyuwenyu/RT-DETR), [D-FINE](https://github.com/Peterande/D-FINE), [DEIM / DEIMv2](https://github.com/ShihuaHuang95/DEIM), and [LW-DETR](https://github.com/Atten4Vis/LW-DETR) (`images` + `orig_target_sizes`) are also supported natively: the backend fills each image's width/height and consumes the original-image pixel boxes directly (`DetectVariant::DETRDeploy`, auto-detected). RF-DETR and YOLO26 end-to-end outputs are supported as well.
+
 In addition, oriented object detection (OBB) is based on [RiO-DETR](https://github.com/RicePasteM/RiO-DETR). Its official ONNX has a single `images` input with three outputs (`labels`/`boxes`/`scores`) and can be built into an engine with `trtexec` directly; see [assets/export/README.md](assets/export/README.md) for conversion details.
 
 After exporting ONNX, you can continue using the TensorRT toolchain to build an engine and deploy inference with this project.
