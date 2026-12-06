@@ -2,8 +2,10 @@
 # -*-coding:utf-8 -*-
 # ==============================================================================
 #
-# Licensed under the MIT License.
-# SPDX-License-Identifier: MIT
+# Based on TensorRT-YOLO (https://github.com/laugh12321/TensorRT-YOLO),
+# Copyright (c) 2025 laugh12321, GPL-3.0.
+# Copyright (c) 2026 TensorRT-DETR Authors, GPL-3.0.
+# SPDX-License-Identifier: GPL-3.0-or-later
 # ==============================================================================
 # File    :   segment.py
 # Version :   6.4.0

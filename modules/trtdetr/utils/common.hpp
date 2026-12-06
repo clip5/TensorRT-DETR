@@ -3,7 +3,9 @@
  * @brief 常用的工具函数、结构体和计时器类的定义
  * @date 2025-06-02
  *
- * @copyright Copyright (c) 2026 TensorRT-DETR Authors. All Rights Reserved.
+ * @copyright 基于 TensorRT-YOLO (https://github.com/laugh12321/TensorRT-YOLO) 修改而来，
+ *            Copyright (c) 2025 laugh12321，GPL-3.0。
+ *            Copyright (c) 2026 TensorRT-DETR Authors，GPL-3.0。
  *
  */
 

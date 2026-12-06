@@ -3,7 +3,9 @@
  * @brief GPU 端 letterbox 预处理 kernel：等比缩放 + 填充 + CHW 归一化
  * @date 2026-10-05
  *
- * @copyright Copyright (c) 2026 TensorRT-DETR Authors. All Rights Reserved.
+ * @copyright 基于 TensorRT-YOLO (https://github.com/laugh12321/TensorRT-YOLO) 修改而来，
+ *            Copyright (c) 2025 laugh12321，GPL-3.0。
+ *            Copyright (c) 2026 TensorRT-DETR Authors，GPL-3.0。
  */
 
 #include <cstdint>

@@ -3,7 +3,9 @@
  * @brief 推理用内存缓冲：统一 Buffer 按 MemoryType 选择分配策略
  * @date 2026-10-05
  *
- * @copyright Copyright (c) 2026 TensorRT-DETR Authors. All Rights Reserved.
+ * @copyright 基于 TensorRT-YOLO (https://github.com/laugh12321/TensorRT-YOLO) 修改而来，
+ *            Copyright (c) 2025 laugh12321，GPL-3.0。
+ *            Copyright (c) 2026 TensorRT-DETR Authors，GPL-3.0。
  */
 
 #pragma once

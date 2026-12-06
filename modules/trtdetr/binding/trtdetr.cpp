@@ -3,7 +3,9 @@
  * @brief pybind11 绑定：将 TensorRT-DETR C++ API 暴露为 Python 模块
  * @date 2026-10-05
  *
- * @copyright Copyright (c) 2026 TensorRT-DETR Authors. All Rights Reserved.
+ * @copyright 基于 TensorRT-YOLO (https://github.com/laugh12321/TensorRT-YOLO) 修改而来，
+ *            Copyright (c) 2025 laugh12321，GPL-3.0。
+ *            Copyright (c) 2026 TensorRT-DETR Authors，GPL-3.0。
  */
 
 #include <pybind11/cast.h>

@@ -1,6 +1,7 @@
 """
 Copyright (c) 2026 TensorRT-DETR Authors. All rights reserved.
-Licensed under the MIT License. SPDX-License-Identifier: MIT
+Based on TensorRT-YOLO (https://github.com/laugh12321/TensorRT-YOLO), Copyright (c) 2025 laugh12321.
+Licensed under the GPL-3.0 License. SPDX-License-Identifier: GPL-3.0-or-later
 =============================================================================================
 File    :   obb.py
 Version :   6.4.0

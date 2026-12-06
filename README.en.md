@@ -2,7 +2,7 @@ English | [简体中文](README.md)
 
 # TensorRT-DETR
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 [![C++17](https://img.shields.io/badge/C++-17-00599C.svg)]()
 [![CUDA](https://img.shields.io/badge/CUDA-11.8%2B-76b900.svg)]()
 [![TensorRT](https://img.shields.io/badge/TensorRT-8.x%20%7C%2010.x-76b900.svg)]()
@@ -179,8 +179,10 @@ cpp examples are available under [examples/cpp](examples/cpp/).
 
 ## License
 
-This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.
+This project is derived from [TensorRT-YOLO](https://github.com/laugh12321/TensorRT-YOLO) (GPL-3.0) and is released under the **GPL-3.0** license. See [LICENSE](LICENSE) for details.
 
 ## 🙏 Acknowledgements
+
+The project structure, TensorRT runtime wrappers, GPU preprocessing, and memory management are modified from [TensorRT-YOLO](https://github.com/laugh12321/TensorRT-YOLO) (Copyright (c) 2025 laugh12321, GPL-3.0). Many thanks to the original author.
 
 The model conversion flow mainly uses [EdgeCrafter](https://github.com/Intellindust-AI-Lab/EdgeCrafter). Thanks to the related open-source projects for their contributions to the TensorRT deployment ecosystem.

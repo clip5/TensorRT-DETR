@@ -2,7 +2,7 @@
 
 # TensorRT-DETR
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 [![C++17](https://img.shields.io/badge/C++-17-00599C.svg)]()
 [![CUDA](https://img.shields.io/badge/CUDA-11.8%2B-76b900.svg)]()
 [![TensorRT](https://img.shields.io/badge/TensorRT-8.x%20%7C%2010.x-76b900.svg)]()
@@ -180,8 +180,10 @@ cpp示例见 [examples/cpp](examples/cpp/)。
 
 ## 许可证
 
-本项目使用 MIT 许可证，详见 [LICENSE](LICENSE)。
+本项目基于 [TensorRT-YOLO](https://github.com/laugh12321/TensorRT-YOLO)（GPL-3.0）修改而来，并遵循 **GPL-3.0** 许可证发布，详见 [LICENSE](LICENSE)。
 
 ## 🙏 致谢
+
+项目的工程结构、TensorRT 运行时封装、GPU 预处理与内存管理等部分基于 [TensorRT-YOLO](https://github.com/laugh12321/TensorRT-YOLO)（Copyright (c) 2025 laugh12321，GPL-3.0）修改而来，在此致谢。
 
 模型转换主要使用 [EdgeCrafter](https://github.com/Intellindust-AI-Lab/EdgeCrafter)。感谢相关开源项目对 TensorRT 部署生态的贡献。

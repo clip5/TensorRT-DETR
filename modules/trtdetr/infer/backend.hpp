@@ -3,7 +3,9 @@
  * @brief TensorRT 推理后端：引擎加载、预处理调度、动态 shape 处理与 CUDA Graph 重放
  * @date 2026-10-05
  *
- * @copyright Copyright (c) 2026 TensorRT-DETR Authors. All Rights Reserved.
+ * @copyright 基于 TensorRT-YOLO (https://github.com/laugh12321/TensorRT-YOLO) 修改而来，
+ *            Copyright (c) 2025 laugh12321，GPL-3.0。
+ *            Copyright (c) 2026 TensorRT-DETR Authors，GPL-3.0。
  */
 
 #pragma once
