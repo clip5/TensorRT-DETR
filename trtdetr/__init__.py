@@ -262,11 +262,12 @@ def convert_to_sv(result: C.result.BaseRes, img_shape: Tuple[int, int]) -> Union
     elif isinstance(result, C.result.PoseRes):
         xy, conf = split_xy_conf(result.kpts)
 
-        return sv.KeyPoints(
-            xy=xy,
-            confidence=conf,
-            class_id=result.class_id,
-        )
+        kwargs = dict(xy=xy, class_id=result.class_id)
+        try:
+            return sv.KeyPoints(keypoint_confidence=conf, **kwargs)
+        except TypeError:
+            # supervision < 0.32 used `confidence`
+            return sv.KeyPoints(confidence=conf, **kwargs)
     elif isinstance(result, C.result.ClassifyRes):
         return sv.Classifications(
             class_id=result.class_id,
