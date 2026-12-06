@@ -116,6 +116,14 @@ void Transform::update(int src_width, int src_height, int dst_width, int dst_hei
     last_src_width_  = src_width;
     last_src_height_ = src_height;
 
+    // 官方 DETR 双输入导出（images + orig_target_sizes）使用直接拉伸，
+    // 无填充；模型输出的原图像素坐标才与预处理保持一致。
+    if (stretch) {
+        meta  = make_int4(dst_width, dst_height, 0, 0);
+        scale = 0.0f;
+        return;
+    }
+
     // 取宽高缩放比中较小者以保持纵横比；居中放置，四周均匀填充
     scale = std::min(static_cast<float>(dst_width) / src_width,
                      static_cast<float>(dst_height) / src_height);

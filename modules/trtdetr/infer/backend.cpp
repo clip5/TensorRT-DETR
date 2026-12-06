@@ -206,12 +206,14 @@ void TrtBackend::setupBuffers() {
         fixed_input_bytes_ =
             static_cast<size_t>(max_shape.y) * infer_config.input_shape->y * infer_config.input_shape->x;
         transforms.emplace_back();
+        transforms.front().stretch = has_orig_size_input_;
         transforms.front().update(infer_config.input_shape->y, infer_config.input_shape->x,
                                   max_shape.w, max_shape.z);
         staging_.allocate(max_shape.x * fixed_input_bytes_);
     } else {
         // 输入分辨率可变：每个批次位一个 Transform；动态引擎按需分配 staging
         transforms.resize(max_shape.x);
+        for (auto& tf : transforms) tf.stretch = has_orig_size_input_;
         fixed_input_bytes_ = static_cast<size_t>(plane_floats_);
         if (!dynamic) staging_.allocate(max_shape.x * fixed_input_bytes_);
     }

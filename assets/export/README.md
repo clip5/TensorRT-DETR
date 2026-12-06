@@ -61,7 +61,7 @@ trtexec \
 
 **适用模型**：RT-DETR、D-FINE、DEIM / DEIMv2、LW-DETR、EdgeCrafter 等官方导出脚本会产生 `images` + `orig_target_sizes` 两个输入的模型。
 
-本项目已原生支持这类引擎：后端会识别 4D 图像输入与 `orig_target_sizes` 辅助输入，每帧按图像实际宽高填充 `(W, H)`；后处理直接使用模型输出的**原图像素坐标**，无需再做 letterbox 反变换。
+本项目已原生支持这类引擎：后端会识别 4D 图像输入与 `orig_target_sizes` 辅助输入，每帧按图像实际宽高填充 `(W, H)`；预处理按官方方式直接拉伸到模型输入尺寸（无 letterbox 填充），因此后处理可直接使用模型输出的**原图像素坐标**，无需再做反变换。
 
 ```bash
 trtexec \
@@ -81,7 +81,7 @@ option.setDetectVariant(DetectVariant::DETRDeploy);  // C++
 TRTDETR(..., task="detect", detect_variant="detrdeploy")  # Python，亦可用 rtdetr/dfine/deim/deimv2/lwdetr
 ```
 
-> 注意：静态 shape 的双输入引擎仍会录制 CUDA Graph，`orig_target_sizes` 的 H2D 拷贝也在图内，每帧只改写 host 端 `(W,H)`；只有动态 shape 引擎才走逐帧 `inferDirect`。预处理仍由 GPU letterbox 完成。
+> 注意：静态 shape 的双输入引擎仍会录制 CUDA Graph，`orig_target_sizes` 的 H2D 拷贝也在图内，每帧只改写 host 端 `(W,H)`；只有动态 shape 引擎才走逐帧 `inferDirect`。预处理仍由 GPU 完成（拉伸，无填充）。
 
 ## 三、可选：转为单输入模型
 

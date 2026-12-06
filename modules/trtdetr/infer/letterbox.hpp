@@ -22,6 +22,7 @@ namespace trtdetr {
 struct Transform {
     int4  meta;              // < (valid_w, valid_h, offset_x, offset_y)
     float scale;             // < 缩放比例
+    bool  stretch = false;   // < 非等比拉伸铺满、无填充（官方 DETR 双输入引擎）
     int   last_src_width_ = -1;   // < 上次处理的源图宽（缓存避免重复计算）
     int   last_src_height_ = -1;  // < 上次处理的源图高
 

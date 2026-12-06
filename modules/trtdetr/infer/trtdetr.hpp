@@ -34,7 +34,8 @@ class BaseModel;  // 前向声明 BaseModel 模板类
  * - RFDETR      : Roboflow RF-DETR 风格，2 个输出（pred_boxes 归一化 cxcywh + logits 原始 logit）。
  * - YoloEnd2End : YOLO 端到端 (NMS-free) 风格，1 个输出 [B,N,6]（xyxy 已在模型输入空间像素、score、class）。
  * - DETRDeploy  : 官方 RT-DETR / D-FINE / DEIM / DEIMv2 导出，输入 images + orig_target_sizes，
- *                 3 个输出（labels/boxes/scores，boxes 已是原图像素 xyxy）。
+ *                 3 个输出（labels/boxes/scores，boxes 已是原图像素 xyxy）。此类引擎按官方方式
+ *                 直接拉伸到模型输入尺寸（无填充），与单输入 EdgeDETR 的 letterbox 预处理不同。
  */
 enum class TRTDETRAPI DetectVariant : int {
     Auto        = 0,
