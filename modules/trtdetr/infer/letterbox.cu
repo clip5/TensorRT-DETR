@@ -9,6 +9,7 @@
  */
 
 #include <cstdint>
+#include <cuda_fp16.h>
 
 #include "letterbox.hpp"
 
@@ -23,10 +24,12 @@ inline __device__ __host__ int ceilDiv(int a, int b) {
  * 1. 判断是否落在有效区域内，区域外直接填 border_value；
  * 2. 区域内将目标像素映射回源图做双线性插值；
  * 3. swap_rb 后按 plane 分离的 CHW 布局写出并做 alpha/beta 归一化。
+ * Tout 为 float 或 __half：fp16 引擎（如 GTR）的图像输入需要 fp16 预处理输出。
  */
+template <typename Tout>
 __device__ void letterboxPixel(
     const uint8_t* __restrict__ src, int src_cols, int src_rows, size_t src_pitch,
-    float* __restrict__ dst, int dst_cols, int dst_rows, int4 meta,
+    Tout* __restrict__ dst, int dst_cols, int dst_rows, int4 meta,
     const ProcessConfig& config, int px, int py) {
     if (px >= dst_cols || py >= dst_rows) return;
 
@@ -82,24 +85,41 @@ __device__ void letterboxPixel(
     }
 
     const size_t plane = static_cast<size_t>(dst_cols) * dst_rows;
-    float* out = dst + static_cast<size_t>(py) * dst_cols + px;
-    out[0]           = pixel.x * config.alpha.x + config.beta.x;
-    out[plane]       = pixel.y * config.alpha.y + config.beta.y;
-    out[2 * plane]   = pixel.z * config.alpha.z + config.beta.z;
+    Tout* out = dst + static_cast<size_t>(py) * dst_cols + px;
+    out[0]           = static_cast<Tout>(pixel.x * config.alpha.x + config.beta.x);
+    out[plane]       = static_cast<Tout>(pixel.y * config.alpha.y + config.beta.y);
+    out[2 * plane]   = static_cast<Tout>(pixel.z * config.alpha.z + config.beta.z);
+}
+
+/// 按 config.out_dtype 分发到 fp32 / fp16 实例（0=fp32，1=fp16）。
+/// dst_batch_offset 为第 batch 张图在 dst 中的字节偏移（调用方按 dtype 算好）。
+__device__ void letterboxDispatch(
+    const uint8_t* __restrict__ src, int src_cols, int src_rows, size_t src_pitch,
+    uint8_t* __restrict__ dst, size_t dst_batch_offset, int dst_cols, int dst_rows, int4 meta,
+    const ProcessConfig& config, int px, int py) {
+    if (config.out_dtype == 1) {
+        letterboxPixel<__half>(src, src_cols, src_rows, src_pitch,
+                              reinterpret_cast<__half*>(dst + dst_batch_offset),
+                              dst_cols, dst_rows, meta, config, px, py);
+    } else {
+        letterboxPixel<float>(src, src_cols, src_rows, src_pitch,
+                              reinterpret_cast<float*>(dst + dst_batch_offset),
+                              dst_cols, dst_rows, meta, config, px, py);
+    }
 }
 
 __global__ void letterboxKernel(
     const uint8_t* __restrict__ src, int src_cols, int src_rows, size_t src_pitch,
-    float* __restrict__ dst, int dst_cols, int dst_rows, int4 meta,
+    uint8_t* __restrict__ dst, int dst_cols, int dst_rows, int4 meta,
     const ProcessConfig config) {
     const int px = blockIdx.x * blockDim.x + threadIdx.x;
     const int py = blockIdx.y * blockDim.y + threadIdx.y;
-    letterboxPixel(src, src_cols, src_rows, src_pitch, dst, dst_cols, dst_rows, meta, config, px, py);
+    letterboxDispatch(src, src_cols, src_rows, src_pitch, dst, 0, dst_cols, dst_rows, meta, config, px, py);
 }
 
 __global__ void letterboxBatchKernel(
     const uint8_t* __restrict__ src, int src_cols, int src_rows, size_t src_pitch,
-    float* __restrict__ dst, int dst_cols, int dst_rows, int4 meta,
+    uint8_t* __restrict__ dst, int dst_cols, int dst_rows, int4 meta,
     const ProcessConfig config, int num_images) {
     const int batch = blockIdx.z;
     if (batch >= num_images) return;
@@ -107,9 +127,10 @@ __global__ void letterboxBatchKernel(
     const int py = blockIdx.y * blockDim.y + threadIdx.y;
 
     const size_t src_image_bytes = static_cast<size_t>(src_rows) * src_pitch;
-    const size_t dst_image_floats = static_cast<size_t>(dst_rows) * dst_cols * 3;
-    letterboxPixel(src + batch * src_image_bytes, src_cols, src_rows, src_pitch,
-                   dst + batch * dst_image_floats, dst_cols, dst_rows, meta, config, px, py);
+    const size_t dst_image_elems = static_cast<size_t>(dst_rows) * dst_cols * 3;
+    const size_t elem_bytes     = (config.out_dtype == 1) ? sizeof(__half) : sizeof(float);
+    letterboxDispatch(src + batch * src_image_bytes, src_cols, src_rows, src_pitch, dst,
+                     batch * dst_image_elems * elem_bytes, dst_cols, dst_rows, meta, config, px, py);
 }
 
 void Transform::update(int src_width, int src_height, int dst_width, int dst_height) {
@@ -149,7 +170,7 @@ void cudaLetterbox(const void* src, int src_cols, int src_rows, size_t src_pitch
     const dim3 grid(ceilDiv(dst_cols, block.x), ceilDiv(dst_rows, block.y));
     letterboxKernel<<<grid, block, 0, stream>>>(
         static_cast<const uint8_t*>(src), src_cols, src_rows, src_pitch,
-        static_cast<float*>(dst), dst_cols, dst_rows, meta, config);
+        static_cast<uint8_t*>(dst), dst_cols, dst_rows, meta, config);
 }
 
 void cudaMultiLetterbox(const void* src, int src_cols, int src_rows, size_t src_pitch,
@@ -159,7 +180,7 @@ void cudaMultiLetterbox(const void* src, int src_cols, int src_rows, size_t src_
     const dim3 grid(ceilDiv(dst_cols, block.x), ceilDiv(dst_rows, block.y), num_images);
     letterboxBatchKernel<<<grid, block, 0, stream>>>(
         static_cast<const uint8_t*>(src), src_cols, src_rows, src_pitch,
-        static_cast<float*>(dst), dst_cols, dst_rows, meta, config, num_images);
+        static_cast<uint8_t*>(dst), dst_cols, dst_rows, meta, config, num_images);
 }
 
 }  // namespace trtdetr

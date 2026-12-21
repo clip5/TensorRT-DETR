@@ -69,6 +69,10 @@ public:
     size_t      numOutputs() const { return output_indices_.size(); }
     bool        hasAuxInputs() const { return !aux_input_indices_.empty(); }
 
+    /// fp16 输出主机视图：kHALF 逐元素转 fp32（每张量独享缓冲，生命周期随 backend 析构）；
+    /// 其余 dtype 直接返回原始 host 指针。GTR 等 fp16 导出的引擎依赖此视图读 boxes/scores。
+    float* hostFloatView(TensorInfo& t);
+
 private:
     /// 枚举 IO 张量，填充 tensor_infos 与 min/max_shape、dynamic 标志
     void queryTensors();
@@ -103,6 +107,8 @@ private:
     bool             graph_has_memcpy_ = false;  // < 捕获图中是否包含 staging->device 拷贝节点
     size_t           fixed_input_bytes_ = 0;     // < input_shape 固定时单张图像字节数
     int              plane_floats_ = 0;          // < 单批模型输入元素数 C*H*W
+    int              image_out_dtype_ = 0;        // < 图像输入 dtype：0=fp32，1=fp16（GTR 等 fp16 引擎）
+    std::vector<std::unique_ptr<std::vector<float>>> fp16_views_;  // < fp16 输出转 fp32 的视图（每张量一份，析构自动释放）
 };
 
 }  // namespace trtdetr

@@ -12,6 +12,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstring>
+#include <cuda_fp16.h>
 #include <stdexcept>
 
 #include "backend.hpp"
@@ -150,6 +151,8 @@ void TrtBackend::queryTensors() {
     if (ios[image_input_index_].shape.nbDims != 4) {
         throw std::runtime_error("Image input tensor must be 4D NCHW: " + ios[image_input_index_].name);
     }
+    // 记录图像输入 dtype：fp16 引擎（如 GTR）需要预处理按 fp16 写出
+    image_out_dtype_ = (ios[image_input_index_].dtype == nvinfer1::DataType::kHALF) ? 1 : 0;
 
     // 图像输入：任一维为 -1 即动态引擎，取 profile 的 MIN/MAX 作为运行范围
     nvinfer1::Dims image_shape = ios[image_input_index_].shape;
@@ -202,6 +205,8 @@ void TrtBackend::setupBuffers() {
     transforms.clear();
     plane_floats_ = max_shape.y * max_shape.z * max_shape.w;
     graph_has_memcpy_ = (staging_type_ == MemoryType::Pinned);
+    // fp16 图像输入引擎：预处理按 fp16 写出（ProcessConfig 随 kernel 参数传入）
+    infer_config.config.out_dtype = image_out_dtype_;
 
     if (infer_config.input_shape.has_value()) {
         // 用户固定了输入分辨率：所有图像同尺寸，单张字节数固定
@@ -303,9 +308,10 @@ void TrtBackend::inferWithGraph(const std::vector<Image>& inputs) {
         }
     } else if (infer_config.cuda_mem) {
         // 显存输入：逐张更新 letterbox kernel 的源指针参数
+        const size_t dst_elem_bytes = (image_out_dtype_ == 1) ? sizeof(__half) : sizeof(float);
         for (int idx = 0; idx < num; ++idx) {
             transforms.front().update(inputs[idx].width, inputs[idx].height, max_shape.w, max_shape.z);
-            float* dst = static_cast<float*>(imageInput().buffer().device()) + idx * plane_floats_;
+            uint8_t* dst = static_cast<uint8_t*>(imageInput().buffer().device()) + idx * plane_floats_ * dst_elem_bytes;
             // cudaGraphExecKernelNodeSetParams 要求参数地址可写，Image 字段为 const，拷贝到局部变量
             const void* src_ptr = inputs[idx].ptr;
             int src_w = inputs[idx].width;
@@ -332,10 +338,11 @@ void TrtBackend::inferWithGraph(const std::vector<Image>& inputs) {
 
         // 有 memcpy 节点时 kernel 从节点 1 开始，否则从 0 开始
         const int kernel_offset = graph_has_memcpy_ ? 1 : 0;
+        const size_t dst_elem_bytes = (image_out_dtype_ == 1) ? sizeof(__half) : sizeof(float);
         uint8_t* dev_base = static_cast<uint8_t*>(staging_.device());
         for (int idx = 0; idx < num; ++idx) {
             transforms[idx].update(inputs[idx].width, inputs[idx].height, max_shape.w, max_shape.z);
-            float* dst = static_cast<float*>(imageInput().buffer().device()) + idx * plane_floats_;
+            uint8_t* dst = static_cast<uint8_t*>(imageInput().buffer().device()) + idx * plane_floats_ * dst_elem_bytes;
             void* src = dev_base;
             dev_base += static_cast<size_t>(row_bytes[idx]) * inputs[idx].height;
 
@@ -359,6 +366,7 @@ void TrtBackend::inferWithGraph(const std::vector<Image>& inputs) {
 
     graph_.launch(stream);
     checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize(infer)");
+
 }
 
 void TrtBackend::inferDirect(const std::vector<Image>& inputs) {
@@ -478,9 +486,26 @@ std::vector<int> TrtBackend::packImages(const std::vector<Image>& inputs) {
     return row_bytes;
 }
 
+/// fp16 输出主机视图：kHALF 逐元素转 fp32，每个张量独享一份缓冲（避免 boxes/scores 交错读取互相覆盖），
+/// 生命周期挂在 backend 上自动释放。fp32 引擎直接返回原指针。GTR 等 fp16 导出依赖此视图。
+float* TrtBackend::hostFloatView(TensorInfo& t) {
+    if (t.dtype() != nvinfer1::DataType::kHALF) {
+        return static_cast<float*>(t.buffer().host());
+    }
+    const size_t elems = std::accumulate(t.shape.d, t.shape.d + t.shape.nbDims, size_t{1}, std::multiplies<size_t>());
+    // 每个张量独享一份缓冲：boxes/scores/masks 在后处理中交错读取，共享缓冲会互相覆盖
+    auto buf = std::make_unique<std::vector<float>>(elems);
+    const __half* src = static_cast<const __half*>(t.buffer().host());
+    for (size_t i = 0; i < elems; ++i) (*buf)[i] = __half2float(src[i]);
+    float* data = buf->data();
+    fp16_views_.push_back(std::move(buf));
+    return data;
+}
+
 void TrtBackend::letterboxOne(const void* src, int src_cols, int src_rows, size_t src_pitch,
                               int batch_idx, const Transform& tf, cudaStream_t cuda_stream) {
-    float* dst = static_cast<float*>(imageInput().buffer().device()) + batch_idx * plane_floats_;
+    const size_t dst_elem_bytes = (image_out_dtype_ == 1) ? sizeof(__half) : sizeof(float);
+    uint8_t* dst = static_cast<uint8_t*>(imageInput().buffer().device()) + batch_idx * plane_floats_ * dst_elem_bytes;
     cudaLetterbox(src, src_cols, src_rows, src_pitch, dst, max_shape.w, max_shape.z,
                   tf.meta, infer_config.config, cuda_stream);
 }

@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cuda_fp16.h>
 #include <memory>
 #include <sstream>
 #include <vector_functions.hpp>
@@ -301,8 +302,8 @@ public:
         auto& score_tensor = out(det_score_slot_);
 
         int      max_num   = box_tensor.shape.d[1];
-        float*   boxes     = static_cast<float*>(box_tensor.buffer().host()) + idx * box_tensor.shape.d[1] * box_tensor.shape.d[2];
-        float*   scores    = static_cast<float*>(score_tensor.buffer().host()) + idx * score_tensor.shape.d[1];
+        float*   boxes     = backend_->hostFloatView(box_tensor) + idx * box_tensor.shape.d[1] * box_tensor.shape.d[2];
+        float*   scores    = backend_->hostFloatView(score_tensor) + idx * score_tensor.shape.d[1];
 
         DetectRes result;
         result.num        = 0;
@@ -344,8 +345,8 @@ public:
 
         int    max_num = box_tensor.shape.d[1];
         int    box_size = box_tensor.shape.d[2];
-        float* boxes   = static_cast<float*>(box_tensor.buffer().host()) + idx * max_num * box_size;
-        float* scores  = static_cast<float*>(score_tensor.buffer().host()) + idx * score_tensor.shape.d[1];
+        float* boxes   = backend_->hostFloatView(box_tensor) + idx * max_num * box_size;
+        float* scores  = backend_->hostFloatView(score_tensor) + idx * score_tensor.shape.d[1];
         float  conf_thresh = backend_->infer_config.config.conf_thresh;
 
         DetectRes result;
@@ -374,8 +375,8 @@ public:
 
         int    max_num     = box_tensor.shape.d[1];
         int    num_classes = logit_tensor.shape.d[2];
-        float* boxes       = static_cast<float*>(box_tensor.buffer().host()) + idx * max_num * box_tensor.shape.d[2];
-        float* logits      = static_cast<float*>(logit_tensor.buffer().host()) + idx * max_num * num_classes;
+        float* boxes       = backend_->hostFloatView(box_tensor) + idx * max_num * box_tensor.shape.d[2];
+        float* logits      = backend_->hostFloatView(logit_tensor) + idx * max_num * num_classes;
 
         DetectRes result;
         result.num        = 0;
@@ -432,7 +433,7 @@ public:
 
         int    max_num = out_tensor.shape.d[1];
         int    stride  = out_tensor.shape.d[2];  // 通常为 6
-        float* data    = static_cast<float*>(out_tensor.buffer().host()) + idx * max_num * stride;
+        float* data    = backend_->hostFloatView(out_tensor) + idx * max_num * stride;
 
         DetectRes result;
         result.num        = 0;
@@ -506,6 +507,10 @@ public:
         auto is_integer = [](nvinfer1::DataType dt) {
             return dt == nvinfer1::DataType::kINT32 || dt == nvinfer1::DataType::kINT64;
         };
+        // fp16 引擎（如 GTR）的 boxes/scores 为 kHALF，与 fp32 的 kFLOAT 同等视为浮点
+        auto is_float = [](nvinfer1::DataType dt) {
+            return dt == nvinfer1::DataType::kFLOAT || dt == nvinfer1::DataType::kHALF;
+        };
 
         if (variant == DetectVariant::YoloEnd2End) {
             det_box_slot_ = 0;
@@ -527,7 +532,7 @@ public:
                     det_box_slot_ = s;
                 } else if (d.nbDims == 2 && is_integer(ti.dtype())) {
                     det_label_slot_ = s;
-                } else if (d.nbDims == 2 && ti.dtype() == nvinfer1::DataType::kFLOAT) {
+                } else if (d.nbDims == 2 && is_float(ti.dtype())) {
                     det_score_slot_ = s;
                 }
             }
@@ -570,8 +575,8 @@ public:
 
         int    max_num = box_tensor.shape.d[1];
         int    box_size = box_tensor.shape.d[2];
-        float* boxes   = static_cast<float*>(box_tensor.buffer().host()) + idx * max_num * box_size;
-        float* scores  = static_cast<float*>(score_tensor.buffer().host()) + idx * score_tensor.shape.d[1];
+        float* boxes   = backend_->hostFloatView(box_tensor) + idx * max_num * box_size;
+        float* scores  = backend_->hostFloatView(score_tensor) + idx * score_tensor.shape.d[1];
         float  conf_thresh = backend_->infer_config.config.conf_thresh;
 
         OBBRes result;
@@ -640,8 +645,8 @@ public:
 
         int    num      = num_at(idx);
         int    box_size = box_tensor.shape.d[2];
-        float* boxes    = static_cast<float*>(box_tensor.buffer().host()) + idx * box_tensor.shape.d[1] * box_size;
-        float* scores   = static_cast<float*>(score_tensor.buffer().host()) + idx * score_tensor.shape.d[1];
+        float* boxes    = backend_->hostFloatView(box_tensor) + idx * box_tensor.shape.d[1] * box_size;
+        float* scores   = backend_->hostFloatView(score_tensor) + idx * score_tensor.shape.d[1];
 
         OBBRes result;
         result.num = num;
@@ -685,6 +690,9 @@ public:
         auto is_integer = [](nvinfer1::DataType dt) {
             return dt == nvinfer1::DataType::kINT32 || dt == nvinfer1::DataType::kINT64;
         };
+        auto is_float = [](nvinfer1::DataType dt) {
+            return dt == nvinfer1::DataType::kFLOAT || dt == nvinfer1::DataType::kHALF;
+        };
 
         for (int s = 0; s < num_outputs; ++s) {
             const auto& ti = backend_->outputAt(s);
@@ -695,7 +703,7 @@ public:
                 obb_num_slot_ = s;
             } else if (d.nbDims == 2 && is_integer(ti.dtype())) {
                 obb_class_slot_ = s;
-            } else if (d.nbDims == 2 && ti.dtype() == nvinfer1::DataType::kFLOAT) {
+            } else if (d.nbDims == 2 && is_float(ti.dtype())) {
                 obb_score_slot_ = s;
             }
         }
@@ -718,9 +726,9 @@ public:
 
         int    max_num   = box_tensor.shape.d[1];
         int    box_size  = box_tensor.shape.d[2];
-        float* boxes     = static_cast<float*>(box_tensor.buffer().host()) + idx * max_num * box_size;
-        float* scores    = static_cast<float*>(score_tensor.buffer().host()) + idx * score_tensor.shape.d[1];
-        float* masks     = static_cast<float*>(mask_tensor.buffer().host()) + idx * mask_tensor.shape.d[1] * mask_height * mask_width;
+        float* boxes     = backend_->hostFloatView(box_tensor) + idx * max_num * box_size;
+        float* scores    = backend_->hostFloatView(score_tensor) + idx * score_tensor.shape.d[1];
+        float* masks     = backend_->hostFloatView(mask_tensor) + idx * mask_tensor.shape.d[1] * mask_height * mask_width;
         float  conf_thresh = backend_->infer_config.config.conf_thresh;
 
         // 带 orig_target_sizes 时 boxes 已是原图像素坐标
@@ -773,6 +781,9 @@ public:
         auto is_integer = [](nvinfer1::DataType dt) {
             return dt == nvinfer1::DataType::kINT32 || dt == nvinfer1::DataType::kINT64;
         };
+        auto is_float = [](nvinfer1::DataType dt) {
+            return dt == nvinfer1::DataType::kFLOAT || dt == nvinfer1::DataType::kHALF;
+        };
 
         for (int s = 0; s < num_outputs; ++s) {
             const auto& ti = backend_->outputAt(s);
@@ -783,7 +794,7 @@ public:
                 seg_box_slot_ = s;
             } else if (d.nbDims == 2 && is_integer(ti.dtype())) {
                 seg_label_slot_ = s;
-            } else if (d.nbDims == 2 && ti.dtype() == nvinfer1::DataType::kFLOAT) {
+            } else if (d.nbDims == 2 && is_float(ti.dtype())) {
                 seg_score_slot_ = s;
             }
         }
@@ -804,8 +815,8 @@ public:
         int   ndim         = kpt_tensor.shape.d[3];
 
         int    max_num = score_tensor.shape.d[1];
-        float* scores  = static_cast<float*>(score_tensor.buffer().host()) + idx * score_tensor.shape.d[1];
-        float* kpts    = static_cast<float*>(kpt_tensor.buffer().host()) + idx * kpt_tensor.shape.d[1] * nkpt * ndim;
+        float* scores  = backend_->hostFloatView(score_tensor) + idx * score_tensor.shape.d[1];
+        float* kpts    = backend_->hostFloatView(kpt_tensor) + idx * kpt_tensor.shape.d[1] * nkpt * ndim;
         float  conf_thresh = backend_->infer_config.config.conf_thresh;
 
         // 带 orig_target_sizes 时关键点已是原图像素坐标
@@ -862,6 +873,9 @@ public:
         auto is_integer = [](nvinfer1::DataType dt) {
             return dt == nvinfer1::DataType::kINT32 || dt == nvinfer1::DataType::kINT64;
         };
+        auto is_float = [](nvinfer1::DataType dt) {
+            return dt == nvinfer1::DataType::kFLOAT || dt == nvinfer1::DataType::kHALF;
+        };
 
         for (int s = 0; s < num_outputs; ++s) {
             const auto& ti = backend_->outputAt(s);
@@ -870,7 +884,7 @@ public:
                 pose_kpt_slot_ = s;
             } else if (d.nbDims == 2 && is_integer(ti.dtype())) {
                 pose_class_slot_ = s;
-            } else if (d.nbDims == 2 && ti.dtype() == nvinfer1::DataType::kFLOAT) {
+            } else if (d.nbDims == 2 && is_float(ti.dtype())) {
                 pose_score_slot_ = s;
             }
         }

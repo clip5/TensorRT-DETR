@@ -71,6 +71,7 @@ struct ProcessConfig {
     float  border_value = 114.0f;                                                 // < 边界值，用于填充
     float3 alpha        = make_float3(1.0 / 255.0 / 0.229f, 1.0 / 255.0 / 0.224f, 1.0 / 255.0 / 0.225f);  // < 归一化系数
     float3 beta         = make_float3(-0.485 / 0.229f, -0.456 / 0.224f, -0.406 / 0.225f);                          // < 偏移量
+    int    out_dtype    = 0;                                                     // < 预处理输出 dtype：0=fp32，1=fp16（GTR 等 fp16 引擎）
 };
 
 /**
