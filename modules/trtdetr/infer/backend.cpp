@@ -51,7 +51,9 @@ TrtBackend::TrtBackend(const std::string& trt_engine_file, const InferConfig& in
     ReadBinaryFromFile(trt_engine_file, &engine_blob);
 
     // 自定义插件库（如 GTR 的 libgla_plugin.so）必须在引擎反序列化前注册；
-    // 多个路径用冒号分隔，由 TRTDETR_PLUGIN_PATH 环境变量提供
+    // 多个路径用冒号分隔，由 TRTDETR_PLUGIN_PATH 环境变量提供。
+    // Python 包导入时会自动把包内插件目录追加到该变量（见 trtdetr/__init__.py），
+    // 因此 pip 安装 wheel 后用户无需任何额外配置即可加载 GTR 等自定义插件引擎。
     if (const char* plugin_paths = std::getenv("TRTDETR_PLUGIN_PATH")) {
         std::string paths(plugin_paths);
         size_t start = 0;

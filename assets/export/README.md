@@ -14,6 +14,7 @@
 | LW-DETR | [Atten4Vis/LW-DETR](https://github.com/Atten4Vis/LW-DETR) | 同上 | 否（可选） |
 | EdgeCrafter | [Intellindust-AI-Lab/EdgeCrafter](https://github.com/Intellindust-AI-Lab/EdgeCrafter) | 官方导出可直接转换；也可用 `export_onnx.py` 固定尺寸 | 否（可选） |
 | RiO-DETR (OBB) | [RicePasteM/RiO-DETR](https://github.com/RicePasteM/RiO-DETR) | 官方 ONNX 即单输入 `labels/boxes/scores` 三输出，`trtexec` 直接转换 | 否，见[第一节](#一直接使用-trtexec-转换的模型) |
+| GTR | [Intellindust-AI-Lab/GTR](https://github.com/Intellindust-AI-Lab/GTR) | 官方 `export_onnx.py` 导出（需 GLA 插件），见 [gtr.md](gtr.md) | 是，见 [gtr.md](gtr.md) |
 
 > 判定原则：**ONNX 只有 `images` 一个输入且输出为 `labels/boxes/scores`** 的模型属于第一类，可直接 `trtexec`；若官方导出脚本会额外把 `orig_target_sizes` 送进 postprocessor，则输出框已是**原图像素坐标**，本项目也能直接加载（`DetectVariant::DETRDeploy`，Auto 会自动识别），无需再裁剪输入。
 

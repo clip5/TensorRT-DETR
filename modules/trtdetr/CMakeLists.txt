@@ -63,6 +63,38 @@ add_target_compile_files(trtdetr)
 configure_target_common_properties(trtdetr)
 install_target(trtdetr "library")
 
+#-------------------------------------------------------------------------------
+# GTR GLA TensorRT 插件（可选，源码编译，不随 wheel 分发预编译 so）
+# 编译产物 libgla_plugin.so 安装到 trtdetr/libs/，Python 包导入时自动注册。
+# 关闭方式：-DBUILD_GLA_PLUGIN=OFF
+#-------------------------------------------------------------------------------
+option(BUILD_GLA_PLUGIN "Build the GTR GLA TensorRT plugin from source" ON)
+if(BUILD_GLA_PLUGIN)
+    add_library(gla_plugin SHARED
+        "${CMAKE_CURRENT_SOURCE_DIR}/plugins/gla/gla_plugin.cu"
+    )
+    target_include_directories(gla_plugin PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/plugins/gla"
+        "${TRT_PATH}/include"
+    )
+    target_link_directories(gla_plugin PRIVATE "${TRT_LIB_DIR}")
+    target_link_libraries(gla_plugin PRIVATE
+        CUDA::cudart
+        ${TRT_LIBS}
+    )
+    set_target_properties(gla_plugin PROPERTIES
+        OUTPUT_NAME "gla_plugin"
+        CXX_VISIBILITY_PRESET "hidden"
+        CUDA_SEPARABLE_COMPILATION ON
+        LIBRARY_OUTPUT_DIRECTORY "${PROJECT_SOURCE_DIR}/trtdetr/libs"
+        LIBRARY_OUTPUT_DIRECTORY_DEBUG "${PROJECT_SOURCE_DIR}/trtdetr/libs"
+        LIBRARY_OUTPUT_DIRECTORY_RELEASE "${PROJECT_SOURCE_DIR}/trtdetr/libs"
+    )
+    target_compile_features(gla_plugin PRIVATE cxx_std_17)
+    # --use_fast_math 与 GTR 官方 build.sh 一致
+    target_compile_options(gla_plugin PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
+endif()
+
 # 设置变量
 set(PACKAGE_VERSION "${PROJECT_VERSION}")
 set(PACKAGE_DIRS "${CMAKE_INSTALL_PREFIX}")

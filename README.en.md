@@ -104,6 +104,8 @@ pip install dist/trtdetr-*.whl
 
 With `BUILD_PYTHON=ON`, the build generates `dist/trtdetr-*.whl`
 
+> The GLA plugin for [GTR](https://github.com/Intellindust-AI-Lab/GTR) models is compiled automatically with the build (`BUILD_GLA_PLUGIN=ON`). See [assets/export/gtr.md](assets/export/gtr.md) for plugin build details and model conversion.
+
 ## 📦 Model Conversion
 
 The models supported by this project are mainly converted from [EdgeCrafter](https://github.com/Intellindust-AI-Lab/EdgeCrafter). The Python export flow in EdgeCrafter has been partially modified for model conversion; see [assets/export_onnx.py](assets/export_onnx.py). The exported ONNX keeps only the image input `images` and does not require extra inputs such as the original image size.
@@ -113,6 +115,8 @@ Official dual-input engines from [RT-DETR](https://github.com/lyuwenyu/RT-DETR),
 In addition, oriented object detection (OBB) is based on [RiO-DETR](https://github.com/RicePasteM/RiO-DETR). Its official ONNX has a single `images` input with three outputs (`labels`/`boxes`/`scores`) and can be built into an engine with `trtexec` directly; see [assets/export/README.md](assets/export/README.md) for conversion details.
 
 After exporting ONNX, you can continue using the TensorRT toolchain to build an engine and deploy inference with this project.
+
+For [GTR](https://github.com/Intellindust-AI-Lab/GTR) (detection / instance segmentation / pose / oriented bounding box / depth estimation), see [assets/export/gtr.md](assets/export/gtr.md) for the plugin build and full conversion flow.
 
 ## 🧩 C++ Examples
 

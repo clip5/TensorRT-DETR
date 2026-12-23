@@ -9,6 +9,31 @@ from . import c_lib_wrap as C
 
 __all__ = ["TRTDETR"]
 
+# 自动注册包内自定义插件（如 GTR 的 libgla_plugin.so）：
+# 扫描 trtdetr/libs/ 下匹配 *plugin*.so / *gla*.so 的文件，追加到 TRTDETR_PLUGIN_PATH，
+# C++ 后端在引擎反序列化前 dlopen 它们。pip 安装 wheel 后用户无需任何额外配置。
+def _register_bundled_plugins() -> None:
+    libs_dir = Path(__file__).parent / "libs"
+    if not libs_dir.is_dir():
+        return
+    bundled = sorted(
+        p for p in libs_dir.glob("*.so")
+        if ("plugin" in p.name.lower() or "gla" in p.name.lower())
+    )
+    if not bundled:
+        return
+    import os
+    existing = os.environ.get("TRTDETR_PLUGIN_PATH", "")
+    existing_parts = [p for p in existing.split(":") if p]
+    for p in bundled:
+        sp = str(p.resolve())
+        if sp not in existing_parts:
+            existing_parts.append(sp)
+    os.environ["TRTDETR_PLUGIN_PATH"] = ":".join(existing_parts)
+
+
+_register_bundled_plugins()
+
 
 class TRTDETR:
     """

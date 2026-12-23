@@ -104,6 +104,8 @@ pip install dist/trtdetr-*.whl
 
 启用 `BUILD_PYTHON=ON` 后，构建会生成 `dist/trtdetr-*.whl`
 
+> [GTR](https://github.com/Intellindust-AI-Lab/GTR) 模型的 GLA 插件随构建自动编译（`BUILD_GLA_PLUGIN=ON`），插件编译与模型转换详见 [assets/export/gtr.md](assets/export/gtr.md)。
+
 ## 📦 模型转换
 
 本项目支持的模型主要基于 [EdgeCrafter](https://github.com/Intellindust-AI-Lab/EdgeCrafter) 转换得到。转换模型时，对 EdgeCrafter 的 Python 导出流程做了部分修改，参考 [assets/export_onnx.py](assets/export_onnx.py) 脚本：导出的 ONNX 仅保留图像输入 `images`，不再额外输入原图尺寸等信息。
@@ -113,6 +115,8 @@ pip install dist/trtdetr-*.whl
 此外，旋转目标检测基于 [RiO-DETR](https://github.com/RicePasteM/RiO-DETR)，其官方 ONNX 为单输入 `labels/boxes/scores` 三输出，可直接用 `trtexec` 构建 engine，转换说明见 [assets/export/README.md](assets/export/README.md)。
 
 导出 ONNX 后，可继续使用 TensorRT 工具链构建 engine，再由本项目进行推理部署。
+
+[GTR](https://github.com/Intellindust-AI-Lab/GTR)（检测 / 实例分割 / 姿态 / 旋转框 / 深度估计）的插件编译与完整转换流程见 [assets/export/gtr.md](assets/export/gtr.md)。
 
 ## 🧩 C++ 示例
 
