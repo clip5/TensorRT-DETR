@@ -70,6 +70,10 @@ const char* resultDoc() {
         return "A class representing instance segmentation results containing bounding boxes, segmentation masks, predicted classes and their confidence scores.";
     } else if constexpr (std::is_same_v<ResultType, trtdetr::PoseRes>) {
         return "A class representing pose estimation results containing bounding boxes, keypoints, predicted classes and their confidence scores.";
+    } else if constexpr (std::is_same_v<ResultType, trtdetr::SemSegRes>) {
+        return "A class representing semantic segmentation results containing a per-pixel class label map.";
+    } else if constexpr (std::is_same_v<ResultType, trtdetr::DepthRes>) {
+        return "A class representing depth estimation results containing a per-pixel depth map (meters).";
     } else {
         return "A class representing classification results containing predicted classes and their confidence scores.";
     }
@@ -171,6 +175,40 @@ void bindKeypointAccessor(py::class_<trtdetr::PoseRes, trtdetr::BaseRes>& cls) {
         "Where each point is [x, y] if c is 2, or [x, y, conf] if c is 3.");
 }
 
+/// 语义分割结果导出逐像素标签图 (H, W)
+void bindSemSegAccessor(py::class_<trtdetr::SemSegRes>& cls) {
+    cls.def_property_readonly(
+        "labels",
+        [](const trtdetr::SemSegRes& r) -> py::array {
+            auto* owner = new std::vector<int>(r.labels);
+            return py::array(
+                py::buffer_info(
+                    owner->data(), sizeof(int), py::format_descriptor<int>::format(),
+                    2, {static_cast<size_t>(r.height), static_cast<size_t>(r.width)},
+                    {sizeof(int) * static_cast<size_t>(r.width), sizeof(int)}),
+                py::cast(owner));
+        },
+        "An array of shape (H, W) containing the per-pixel class label map "
+        "(in model input resolution).");
+}
+
+/// 深度估计结果导出逐像素深度图 (H, W)
+void bindDepthAccessor(py::class_<trtdetr::DepthRes>& cls) {
+    cls.def_property_readonly(
+        "depth",
+        [](const trtdetr::DepthRes& r) -> py::array {
+            auto* owner = new std::vector<float>(r.depth);
+            return py::array(
+                py::buffer_info(
+                    owner->data(), sizeof(float), py::format_descriptor<float>::format(),
+                    2, {static_cast<size_t>(r.height), static_cast<size_t>(r.width)},
+                    {sizeof(float) * static_cast<size_t>(r.width), sizeof(float)}),
+                py::cast(owner));
+        },
+        "An array of shape (H, W) containing the per-pixel depth map in meters "
+        "(in model input resolution).");
+}
+
 template <typename ResultType>
 void bindResult(py::module& m, const std::string& name) {
     py::class_<ResultType, trtdetr::BaseRes> cls(m, name.c_str(), resultDoc<ResultType>());
@@ -180,7 +218,7 @@ void bindResult(py::module& m, const std::string& name) {
 }
 
 void bindResultModule(py::module& m) {
-    m.doc() = "Result module of trtdetr, providing Python bindings for various computer vision result types including classification, object detection, rotated object detection, instance segmentation and pose estimation.";
+    m.doc() = "Result module of trtdetr, providing Python bindings for various computer vision result types including classification, object detection, rotated object detection, instance segmentation, semantic segmentation, depth estimation and pose estimation.";
 
     // 基类：数量 / 类别 / 置信度等公共字段
     py::class_<trtdetr::BaseRes>(m, "BaseRes",
@@ -205,6 +243,24 @@ void bindResultModule(py::module& m) {
     bindResult<trtdetr::SegmentRes>(m, "SegmentRes");
     bindResult<trtdetr::PoseRes>(m, "PoseRes");
     bindResult<trtdetr::ClassifyRes>(m, "ClassifyRes");
+
+    // 语义分割 / 深度估计结果不继承 BaseRes（无检测框概念），单独绑定
+    {
+        py::class_<trtdetr::SemSegRes> cls(m, "SemSegRes", resultDoc<trtdetr::SemSegRes>());
+        cls.def(py::init<>())
+            .def_property_readonly("num_classes", [](const trtdetr::SemSegRes& r) { return r.num_classes; },
+                                  "Number of semantic classes (channel count of the engine output).")
+            .def_property_readonly("width", [](const trtdetr::SemSegRes& r) { return r.width; }, "Label map width.")
+            .def_property_readonly("height", [](const trtdetr::SemSegRes& r) { return r.height; }, "Label map height.");
+        bindSemSegAccessor(cls);
+    }
+    {
+        py::class_<trtdetr::DepthRes> cls(m, "DepthRes", resultDoc<trtdetr::DepthRes>());
+        cls.def(py::init<>())
+            .def_property_readonly("width", [](const trtdetr::DepthRes& r) { return r.width; }, "Depth map width.")
+            .def_property_readonly("height", [](const trtdetr::DepthRes& r) { return r.height; }, "Depth map height.");
+        bindDepthAccessor(cls);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -234,7 +290,9 @@ void bindOptionModule(py::module& m) {
         .def("set_normalize_params", &trtdetr::InferOption::setNormalizeParams, "Set normalization parameters for image preprocessing.")
         .def("set_input_dimensions", &trtdetr::InferOption::setInputDimensions, "Set the input dimensions (height, width) for the model.")
         .def("set_detect_variant", &trtdetr::InferOption::setDetectVariant,
-             "Set the DetectModel output variant. Default DetectVariant.Auto lets the library sniff it from the engine outputs.");
+             "Set the DetectModel output variant. Default DetectVariant.Auto lets the library sniff it from the engine outputs.")
+        .def("enable_stretch_preprocess", &trtdetr::InferOption::enableStretchPreprocess,
+             "Use direct stretching (no letterbox padding) for preprocessing. Required by models like GTR that were trained/evaluated with stretching.");
 }
 
 // ---------------------------------------------------------------------------
@@ -275,13 +333,15 @@ void bindModel(py::module& m, const std::string& name) {
 void bindModelModule(py::module& m) {
     m.doc() =
         "Model module of trtdetr, providing TensorRT-accelerated inference for computer vision tasks, "
-        "including ClassifyModel, DetectModel, OBBModel, SegmentModel, and PoseModel.";
+        "including ClassifyModel, DetectModel, OBBModel, SegmentModel, SemSegModel, DepthModel, and PoseModel.";
 
     bindModel<trtdetr::DetectModel>(m, "DetectModel");
     bindModel<trtdetr::OBBModel>(m, "OBBModel");
     bindModel<trtdetr::SegmentModel>(m, "SegmentModel");
     bindModel<trtdetr::PoseModel>(m, "PoseModel");
     bindModel<trtdetr::ClassifyModel>(m, "ClassifyModel");
+    bindModel<trtdetr::SemSegModel>(m, "SemSegModel");
+    bindModel<trtdetr::DepthModel>(m, "DepthModel");
 }
 
 }  // namespace

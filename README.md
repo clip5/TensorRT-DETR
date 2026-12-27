@@ -7,7 +7,7 @@
 [![CUDA](https://img.shields.io/badge/CUDA-11.8%2B-76b900.svg)]()
 [![TensorRT](https://img.shields.io/badge/TensorRT-8.x%20%7C%2010.x-76b900.svg)]()
 
-TensorRT-DETR 是面向 NVIDIA GPU 的 C++/CUDA/TensorRT 推理部署库，提供 C++ 与 Python 两套接口，当前覆盖目标检测、实例分割、姿态估计、旋转目标检测任务。
+TensorRT-DETR 是面向 NVIDIA GPU 的 C++/CUDA/TensorRT 推理部署库，提供 C++ 与 Python 两套接口，当前覆盖目标检测、实例分割、语义分割、姿态估计、旋转目标检测、深度估计任务。
 
 <div align="center">
   <img src="assets/detect_result.jpg" width="24%">
@@ -19,7 +19,7 @@ TensorRT-DETR 是面向 NVIDIA GPU 的 C++/CUDA/TensorRT 推理部署库，提�
 
 ## ✨ 特性
 
-- 🚀 任务覆盖：检测 / 分割 / 姿态 / 旋转框
+- 🚀 任务覆盖：检测 / 分割 / 语义分割 / 姿态 / 旋转框 / 深度估计
 - ⚡ 高性能推理内核：CUDA Stream + CUDA Graph 加速、GPU 端 letterbox 预处理
 - 🧠 多种内存策略：Device / Unified / Mapped 按需切换
 - 🔗 C++ 与 Python 双接口，pybind11 wheel 一键安装

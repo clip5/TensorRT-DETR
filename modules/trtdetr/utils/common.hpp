@@ -86,6 +86,7 @@ struct InferConfig {
     std::optional<int2> input_shape;                        // < 输入数据的高、宽，未设置时表示宽度可变（用于输入数据宽高确定的任务场景：监控视频分析，AI外挂等）
     ProcessConfig       config;                             // < 图像预处理配置
     DetectVariant       detect_variant = DetectVariant::Auto;  // < 检测模型输出变体（仅 DetectModel 生效）
+    bool                stretch_preprocess = false;        // < 预处理直接拉伸到模型输入尺寸（无 letterbox 填充）；GTR 等训练时用拉伸的模型需要开启
 };
 
 /**

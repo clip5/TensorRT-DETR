@@ -39,13 +39,15 @@ class TRTDETR:
     """
     TensorRT-DETR unified interface
 
-    One-stop gateway to TensorRT-accelerated vision models for five tasks:
+    One-stop gateway to TensorRT-accelerated vision models for seven tasks:
 
-        * detect   - Object Detection
-        * segment  - Instance Segmentation
-        * classify - Image Classification
+        * detect    - Object Detection
+        * segment   - Instance Segmentation
+        * semseg    - Semantic Segmentation (per-pixel class label map)
+        * classify  - Image Classification
         * pose     - Pose Estimation
         * obb      - Oriented Bounding-Box
+        * depth     - Depth Estimation (per-pixel depth map in meters)
 
     Attributes:
         task_map (Dict[str, Type[C.model.BaseModel]]): Task-to-model mapping.
@@ -56,6 +58,8 @@ class TRTDETR:
         >>> from trtdetr import TRTDETR
         >>> det = TRTDETR("yolo11n.engine", task="detect")
         >>> seg = TRTDETR("yolo11n-seg.engine", task="segment", device=1)
+        >>> sem = TRTDETR("gtrsemseg_s.engine", task="semseg")
+        >>> dep = TRTDETR("gtrdepth_s.engine", task="depth")
         >>> cls = TRTDETR("yolo11n-cls.engine", task="classify",
         ...               mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225))
     """
@@ -73,13 +77,14 @@ class TRTDETR:
         std: Optional[Tuple[float, float, float]] = None,
         input_size: Optional[Tuple[int, int]] = None,
         detect_variant: Optional[str] = None,
+        stretch: Optional[bool] = None,
     ) -> None:
         """
         Initialize TRTDETR model
 
         Args:
             model (str | Path): Path to TensorRT engine (*.engine).
-            task (str): Task in {'detect', 'segment', 'classify', 'pose', 'obb'}.
+            task (str): Task in {'detect', 'segment', 'semseg', 'classify', 'pose', 'obb', 'depth'}.
             device (int, optional): GPU device id. Default 0.
             swap_rb (bool, optional): Swap R<->B during preprocessing. Default True.
             profile (bool, optional): Enable latency profiler. Default False.
@@ -98,6 +103,10 @@ class TRTDETR:
                                             'detrdeploy' for official RT-DETR/D-FINE/DEIM engines with
                                             `images` + `orig_target_sizes` inputs. Set explicitly when
                                             the engine uses non-standard tensor names.
+            stretch (bool, optional): Preprocess by direct stretching to model input size (no letterbox
+                                    padding). Required by models like GTR that were trained/evaluated
+                                    with stretching. Default None (letterbox; dual-input DETR engines
+                                    always stretch regardless).
         """
         option = C.option.InferOption()
         option.set_device_id(device)
@@ -115,6 +124,8 @@ class TRTDETR:
             option.set_input_dimensions(input_size[0], input_size[1])
         if detect_variant is not None:
             option.set_detect_variant(self._resolve_detect_variant(detect_variant))
+        if stretch:
+            option.enable_stretch_preprocess()
 
         self._task = task
         self._model = self.task_map[task](model, option)
@@ -154,8 +165,10 @@ class TRTDETR:
             "classify": C.model.ClassifyModel,
             "detect": C.model.DetectModel,
             "segment": C.model.SegmentModel,
+            "semseg": C.model.SemSegModel,
             "pose": C.model.PoseModel,
             "obb": C.model.OBBModel,
+            "depth": C.model.DepthModel,
         }
 
     @property
@@ -197,8 +210,8 @@ class TRTDETR:
         self,
         source: Union[str, Path, np.ndarray, List[Union[str, Path, np.ndarray]]],
     ) -> Union[
-        Union[sv.Detections, sv.KeyPoints, sv.Classifications],
-        List[Union[sv.Detections, sv.KeyPoints, sv.Classifications]],
+        Union[sv.Detections, sv.KeyPoints, sv.Classifications, "C.result.SemSegRes", "C.result.DepthRes"],
+        List[Union[sv.Detections, sv.KeyPoints, sv.Classifications, "C.result.SemSegRes", "C.result.DepthRes"]],
     ]:
         """
         Predict on an image or batch of images.
@@ -251,15 +264,18 @@ class TRTDETR:
         return self._model.profile()
 
 
-def convert_to_sv(result: C.result.BaseRes, img_shape: Tuple[int, int]) -> Union[sv.Detections, sv.KeyPoints, sv.Classifications]:
+def convert_to_sv(result, img_shape: Tuple[int, int]):
     """
-    Convert C.result.BaseRes -> supervision format (sv.Detections / KeyPoints / Classifications)
+    Convert C.result.* -> supervision format where applicable.
 
     Args:
-        result (C.result.BaseRes): The C++ result object to convert.
+        result: The C++ result object to convert.
+        img_shape: Original image shape (H, W).
 
     Returns:
-        Union[sv.Detections, sv.KeyPoints, sv.Classifications]: The converted Supervision object.
+        sv.Detections / sv.KeyPoints / sv.Classifications for detection-style results,
+        or the raw C++ result (SemSegRes / DepthRes) for dense-prediction tasks that
+        have no supervision equivalent.
     """
 
     if isinstance(result, C.result.DetectRes):
@@ -298,6 +314,9 @@ def convert_to_sv(result: C.result.BaseRes, img_shape: Tuple[int, int]) -> Union
             class_id=result.class_id,
             confidence=result.confidence,
         )
+    elif isinstance(result, (C.result.SemSegRes, C.result.DepthRes)):
+        # 语义分割 / 深度估计为整图密集预测，无 supervision 对应类型，直接返回原始结果
+        return result
     else:
         raise ValueError(f"Unknown result type: {type(result)}")
 

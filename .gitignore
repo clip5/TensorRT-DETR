@@ -1,5 +1,6 @@
 # Build and compilation directories
 build/
+build2/
 install
 bin/
 libs/

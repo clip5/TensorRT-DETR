@@ -403,6 +403,47 @@ struct TRTDETRAPI PoseRes : public BaseRes {
 };
 
 /**
+ * @brief 语义分割结果结构体：整图逐像素类别标签图（不继承 BaseRes，无检测框概念）
+ */
+struct TRTDETRAPI SemSegRes {
+    int               num_classes = 0;  // < 类别数（通道数）
+    int               width  = 0;       // < 标签图宽度（模型输入空间）
+    int               height = 0;       // < 标签图高度（模型输入空间）
+    std::vector<int> labels;             // < 逐像素类别标签，行主序 height*width
+
+    SemSegRes() = default;
+
+    SemSegRes(int num_classes, int width, int height, std::vector<int>&& labels)
+        : num_classes(num_classes), width(width), height(height), labels(std::move(labels)) {}
+
+    friend std::ostream& operator<<(std::ostream& os, const SemSegRes& res) {
+        os << "SemSegRes(num_classes=" << res.num_classes << ", width=" << res.width
+           << ", height=" << res.height << ", labels.size=" << res.labels.size() << ")";
+        return os;
+    }
+};
+
+/**
+ * @brief 深度估计结果结构体：整图逐像素深度图（米，不继承 BaseRes）
+ */
+struct TRTDETRAPI DepthRes {
+    int               width  = 0;  // < 深度图宽度（模型输入空间）
+    int               height = 0;  // < 深度图高度（模型输入空间）
+    std::vector<float> depth;      // < 逐像素深度（米），行主序 height*width
+
+    DepthRes() = default;
+
+    DepthRes(int width, int height, std::vector<float>&& depth)
+        : width(width), height(height), depth(std::move(depth)) {}
+
+    friend std::ostream& operator<<(std::ostream& os, const DepthRes& res) {
+        os << "DepthRes(width=" << res.width << ", height=" << res.height
+           << ", depth.size=" << res.depth.size() << ")";
+        return os;
+    }
+};
+
+/**
  * @brief 推理选项配置类
  */
 class TRTDETRAPI InferOption {
@@ -481,6 +522,14 @@ public:
      * @param variant 检测输出变体
      */
     void setDetectVariant(DetectVariant variant);
+
+    /**
+     * @brief 启用直接拉伸预处理（无 letterbox 填充）
+     *
+     * 部分模型（如 GTR）训练/评估时直接将图像拉伸到模型输入尺寸而非等比缩放填充，
+     * 使用这类模型的 engine 时应开启此选项以获得与训练一致的预处理。
+     */
+    void enableStretchPreprocess();
 
 private:
     class Impl;                   // 前向声明实现类
@@ -713,6 +762,88 @@ public:
      * @return 推理结果向量
      */
     std::vector<PoseRes> predict(const std::vector<Image>& images);
+};
+
+class TRTDETRAPI SemSegModel : public BaseModel {
+public:
+    // 私有的无参构造函数，仅在 clone 方法中使用
+    SemSegModel();
+    ~SemSegModel();
+
+    /**
+     * @brief 构造一个新的 SemSegModel 对象
+     *
+     * 引擎输出为逐像素 logits [B, C, H, W]（如 GTR 的 pred_sem_seg），
+     * 后处理取 argmax 得到类别标签图（模型输入空间分辨率）。
+     *
+     * @param trt_engine_file TensorRT 引擎文件路径
+     * @param infer_option 推理选项
+     */
+    explicit SemSegModel(const std::string& trt_engine_file, const InferOption& infer_option);
+
+    /**
+     * @brief 克隆 SemSegModel 对象
+     *
+     * @return 克隆后的 SemSegModel 对象的智能指针
+     */
+    std::unique_ptr<SemSegModel> clone() const;
+
+    /**
+     * @brief 对单张图像进行推理
+     *
+     * @param image 输入图像
+     * @return 推理结果（逐像素类别标签图）
+     */
+    SemSegRes predict(const Image& image);
+
+    /**
+     * @brief 对多张图像进行推理
+     *
+     * @param images 输入图像向量
+     * @return 推理结果向量
+     */
+    std::vector<SemSegRes> predict(const std::vector<Image>& images);
+};
+
+class TRTDETRAPI DepthModel : public BaseModel {
+public:
+    // 私有的无参构造函数，仅在 clone 方法中使用
+    DepthModel();
+    ~DepthModel();
+
+    /**
+     * @brief 构造一个新的 DepthModel 对象
+     *
+     * 引擎输出为逐像素深度图 [B, H, W]（米，如 GTR 的 pred_depth），
+     * 后处理直接返回深度值。
+     *
+     * @param trt_engine_file TensorRT 引擎文件路径
+     * @param infer_option 推理选项
+     */
+    explicit DepthModel(const std::string& trt_engine_file, const InferOption& infer_option);
+
+    /**
+     * @brief 克隆 DepthModel 对象
+     *
+     * @return 克隆后的 DepthModel 对象的智能指针
+     */
+    std::unique_ptr<DepthModel> clone() const;
+
+    /**
+     * @brief 对单张图像进行推理
+     *
+     * @param image 输入图像
+     * @return 推理结果（逐像素深度图，米）
+     */
+    DepthRes predict(const Image& image);
+
+    /**
+     * @brief 对多张图像进行推理
+     *
+     * @param images 输入图像向量
+     * @return 推理结果向量
+     */
+    std::vector<DepthRes> predict(const std::vector<Image>& images);
 };
 
 }  // namespace trtdetr

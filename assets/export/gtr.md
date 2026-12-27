@@ -77,7 +77,7 @@ trtexec \
 
 ## 四、推理
 
-本项目自动识别 GTR 引擎的输出布局（labels 为 float/int、boxes/scores 为 fp16 均可），无需额外配置：
+本项目自动识别 GTR 引擎的输出布局（labels 为 float/int、boxes/scores 为 fp16 均可），无需额外配置。**注意 GTR 训练/评估时采用直接拉伸预处理（无 letterbox 填充），加载 engine 时必须加 `stretch=True`**，否则深度/语义分割等密集预测结果会偏移：
 
 ```python
 from trtdetr import TRTDETR
@@ -86,9 +86,11 @@ det = TRTDETR("gtr_s.engine", task="detect")
 seg = TRTDETR("gtrseg_s.engine", task="segment")
 pose = TRTDETR("gtrpose_s.engine", task="pose")
 obb = TRTDETR("gtrobb_s.engine", task="obb")
+sem = TRTDETR("gtrsemseg_s.engine", task="semseg", stretch=True)   # 返回 SemSegRes：labels[H,W] 逐像素类别
+dep = TRTDETR("gtrdepth_s.engine", task="depth", stretch=True)     # 返回 DepthRes：depth[H,W] 逐像素深度（米）
 ```
 
-深度估计（GTRDepth）导出为 raw 单输出 `pred_depth`（`--postproc` 不支持 depth），本项目暂无对应 task；可自行加载 engine 取 `pred_depth` 图做后处理，或参考其官方 DPT head 实现自定义后处理。
+语义分割（`semseg`）输出 `pred_sem_seg` logits `[1, C, H, W]`，库内 argmax 为类别标签图（Cityscapes 为 19 类，trainId 顺序）；深度估计（`depth`）输出 `pred_depth` `[1, H, W]`，单位为米。两者均为模型输入分辨率的整图结果，映射回原图需自行 resize（语义分割用最近邻，深度用线性插值）。
 
 ## 五、已知问题
 

@@ -110,6 +110,7 @@ public:
     void        enablePerformanceReport() { infer_config.enable_performance_report = true; }
     void        setInputDimensions(int width, int height) { infer_config.input_shape = make_int2(height, width); }
     void        setDetectVariant(DetectVariant variant) { infer_config.detect_variant = variant; }
+    void        enableStretchPreprocess() { infer_config.stretch_preprocess = true; }
     void        enableSwapRB() { infer_config.config.swap_rb = true; }
     void        setBorderValue(float value) { infer_config.config.border_value = value; }
     void        setConfThresh(float thresh) { infer_config.config.conf_thresh = thresh; };
@@ -146,6 +147,7 @@ void InferOption::setConfThresh(float thresh) { impl_->setConfThresh(thresh); }
 void InferOption::setNormalizeParams(const std::vector<float>& mean, const std::vector<float>& std) { impl_->setNormalizeParams(mean, std); }
 void InferOption::setInputDimensions(int width, int height) { impl_->setInputDimensions(height, width); }
 void InferOption::setDetectVariant(DetectVariant variant) { impl_->setDetectVariant(variant); }
+void InferOption::enableStretchPreprocess() { impl_->enableStretchPreprocess(); }
 
 class BaseModel::Impl {
 public:
@@ -186,6 +188,10 @@ public:
         clone_impl->pose_score_slot_         = pose_score_slot_;
         clone_impl->pose_class_slot_         = pose_class_slot_;
         clone_impl->pose_kpt_slot_           = pose_kpt_slot_;
+        clone_impl->semseg_slot_resolved_    = semseg_slot_resolved_;
+        clone_impl->semseg_logits_slot_     = semseg_logits_slot_;
+        clone_impl->depth_slot_resolved_     = depth_slot_resolved_;
+        clone_impl->depth_map_slot_         = depth_map_slot_;
         return clone_impl;
     }
 
@@ -895,6 +901,96 @@ public:
         pose_slots_resolved_ = true;
     }
 
+    // SemSegModel 的后处理方法实现：逐像素 logits [B, C, H, W] -> argmax 标签图
+    SemSegRes postProcessSemSeg(int idx) {
+        resolveSemSegSlot();
+        auto& logits_tensor = out(semseg_logits_slot_);
+        const auto& d = logits_tensor.shape;
+
+        const int num_classes = d.d[1];
+        const int h = d.d[2];
+        const int w = d.d[3];
+        const float* logits = backend_->hostFloatView(logits_tensor) + idx * num_classes * h * w;
+
+        SemSegRes result(num_classes, w, h, std::vector<int>(h * w));
+        const size_t plane = static_cast<size_t>(h) * w;
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                int   best_c = 0;
+                float best_v = logits[0 * plane + y * w + x];
+                for (int c = 1; c < num_classes; ++c) {
+                    const float v = logits[c * plane + y * w + x];
+                    if (v > best_v) {
+                        best_v = v;
+                        best_c = c;
+                    }
+                }
+                result.labels[y * w + x] = best_c;
+            }
+        }
+        return result;
+    }
+
+    void resolveSemSegSlot() {
+        if (semseg_slot_resolved_) return;
+        const int num_outputs = static_cast<int>(backend_->numOutputs());
+        auto is_float = [](nvinfer1::DataType dt) {
+            return dt == nvinfer1::DataType::kFLOAT || dt == nvinfer1::DataType::kHALF;
+        };
+
+        // 语义分割引擎通常只有 1 个 4D 浮点输出 [B, C, H, W]
+        for (int s = 0; s < num_outputs; ++s) {
+            const auto& ti = backend_->outputAt(s);
+            const auto& d  = ti.shape;
+            if (d.nbDims == 4 && is_float(ti.dtype())) {
+                semseg_logits_slot_ = s;
+                break;
+            }
+        }
+
+        if (semseg_logits_slot_ < 0) {
+            throw std::runtime_error(MAKE_ERROR_MESSAGE("SemSegModel: unsupported output layout; outputs=" + shapeSummary()));
+        }
+        semseg_slot_resolved_ = true;
+    }
+
+    // DepthModel 的后处理方法实现：逐像素深度图 [B, H, W]（米）
+    DepthRes postProcessDepth(int idx) {
+        resolveDepthSlot();
+        auto& depth_tensor = out(depth_map_slot_);
+        const auto& d = depth_tensor.shape;
+
+        const int h = d.d[1];
+        const int w = d.d[2];
+        const float* depth = backend_->hostFloatView(depth_tensor) + idx * h * w;
+
+        DepthRes result(w, h, std::vector<float>(depth, depth + h * w));
+        return result;
+    }
+
+    void resolveDepthSlot() {
+        if (depth_slot_resolved_) return;
+        const int num_outputs = static_cast<int>(backend_->numOutputs());
+        auto is_float = [](nvinfer1::DataType dt) {
+            return dt == nvinfer1::DataType::kFLOAT || dt == nvinfer1::DataType::kHALF;
+        };
+
+        // 深度引擎通常只有 1 个 3D 浮点输出 [B, H, W]
+        for (int s = 0; s < num_outputs; ++s) {
+            const auto& ti = backend_->outputAt(s);
+            const auto& d  = ti.shape;
+            if (d.nbDims == 3 && is_float(ti.dtype())) {
+                depth_map_slot_ = s;
+                break;
+            }
+        }
+
+        if (depth_map_slot_ < 0) {
+            throw std::runtime_error(MAKE_ERROR_MESSAGE("DepthModel: unsupported output layout; outputs=" + shapeSummary()));
+        }
+        depth_slot_resolved_ = true;
+    }
+
 private:
     std::unique_ptr<TrtBackend> backend_;           // < TensorRT 后端
     unsigned long long          total_request_{0};  // < 总请求数
@@ -913,6 +1009,12 @@ private:
 
     bool pose_slots_resolved_{false};
     int  pose_score_slot_{-1}, pose_class_slot_{-1}, pose_kpt_slot_{-1};
+
+    bool semseg_slot_resolved_{false};
+    int  semseg_logits_slot_{-1};
+
+    bool depth_slot_resolved_{false};
+    int  depth_map_slot_{-1};
 };
 
 BaseModel::BaseModel()  = default;
@@ -1071,6 +1173,64 @@ std::vector<PoseRes> PoseModel::predict(const std::vector<Image>& images) {
 }
 
 PoseRes PoseModel::predict(const Image& image) {
+    return predict(std::vector<Image>{image}).front();
+}
+
+SemSegModel::SemSegModel()  = default;
+SemSegModel::~SemSegModel() = default;
+
+SemSegModel::SemSegModel(const std::string& trt_engine_file, const InferOption& infer_option)
+    : BaseModel(trt_engine_file, infer_option) {}
+
+std::unique_ptr<SemSegModel> SemSegModel::clone() const {
+    auto clone_model   = std::make_unique<SemSegModel>();
+    clone_model->impl_ = impl_->clone();
+    return clone_model;
+}
+
+std::vector<SemSegRes> SemSegModel::predict(const std::vector<Image>& images) {
+    auto processImages = [this](size_t num) -> std::vector<SemSegRes> {
+        std::vector<SemSegRes> results(num);
+        for (size_t idx = 0; idx < num; ++idx) {
+            results[idx] = this->impl_->postProcessSemSeg(idx);
+        }
+        return results;
+    };
+
+    // withPerformanceReport
+    return impl_->withPerformanceReport<decltype(processImages), std::vector<SemSegRes>>(images, processImages);
+}
+
+SemSegRes SemSegModel::predict(const Image& image) {
+    return predict(std::vector<Image>{image}).front();
+}
+
+DepthModel::DepthModel()  = default;
+DepthModel::~DepthModel() = default;
+
+DepthModel::DepthModel(const std::string& trt_engine_file, const InferOption& infer_option)
+    : BaseModel(trt_engine_file, infer_option) {}
+
+std::unique_ptr<DepthModel> DepthModel::clone() const {
+    auto clone_model   = std::make_unique<DepthModel>();
+    clone_model->impl_ = impl_->clone();
+    return clone_model;
+}
+
+std::vector<DepthRes> DepthModel::predict(const std::vector<Image>& images) {
+    auto processImages = [this](size_t num) -> std::vector<DepthRes> {
+        std::vector<DepthRes> results(num);
+        for (size_t idx = 0; idx < num; ++idx) {
+            results[idx] = this->impl_->postProcessDepth(idx);
+        }
+        return results;
+    };
+
+    // withPerformanceReport
+    return impl_->withPerformanceReport<decltype(processImages), std::vector<DepthRes>>(images, processImages);
+}
+
+DepthRes DepthModel::predict(const Image& image) {
     return predict(std::vector<Image>{image}).front();
 }
 
