@@ -87,6 +87,7 @@ struct InferConfig {
     ProcessConfig       config;                             // < 图像预处理配置
     DetectVariant       detect_variant = DetectVariant::Auto;  // < 检测模型输出变体（仅 DetectModel 生效）
     bool                stretch_preprocess = false;        // < 预处理直接拉伸到模型输入尺寸（无 letterbox 填充）；GTR 等训练时用拉伸的模型需要开启
+    bool                keep_outputs_on_device = false;     // < 输出保留在显存中，由 GPU 后处理按需回传紧凑结果
 };
 
 /**

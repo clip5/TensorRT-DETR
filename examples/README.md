@@ -24,6 +24,8 @@ examples/
 
 任务目录保留模型、图片、标签和输出目录；源码统一放在 `examples/cpp` 和 `examples/python`。
 
+> 目前示例覆盖 `detect` / `segment` / `pose` / `obb` / `mutli_thread`；`semseg` / `depth` / `classify` 暂无独立示例脚本，可直接使用 `TRTDETR` Python API（语义分割 / 深度估计用法见 [assets/export/gtr.md](../assets/export/gtr.md)）。
+
 ## C++ 示例编译
 
 推荐从仓库根目录统一编译：

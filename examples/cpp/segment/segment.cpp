@@ -72,35 +72,43 @@ void visualize(cv::Mat& image, trtdetr::SegmentRes& result, const std::vector<st
         cv::rectangle(image, cv::Point(box.left, box.top - label_size.height), cv::Point(box.left + label_size.width, box.top), cv::Scalar(125, 40, 81), -1);
         cv::putText(image, label_text, cv::Point(box.left, box.top), cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(253, 168, 208), 1);
 
-        // DETR 分割 mask 是模型输入空间的低分辨率整图 mask，不是 bbox-local mask。
-        // 这里根据 letterbox 规则先裁掉 padding 区域，再缩放回原图大小。
-        cv::Mat model_mask(result.masks[i].height, result.masks[i].width, CV_32FC1, result.masks[i].data.data());
-
-        int   model_w = result.masks[i].width * 4;
-        int   model_h = result.masks[i].height * 4;
-        float scale   = std::min(static_cast<float>(model_w) / im_w, static_cast<float>(model_h) / im_h);
-        int   valid_w = static_cast<int>(std::round(scale * im_w));
-        int   valid_h = static_cast<int>(std::round(scale * im_h));
-        int   offset_x = (model_w - valid_w) / 2;
-        int   offset_y = (model_h - valid_h) / 2;
-
-        int crop_x = static_cast<int>(std::round(offset_x * static_cast<float>(result.masks[i].width) / model_w));
-        int crop_y = static_cast<int>(std::round(offset_y * static_cast<float>(result.masks[i].height) / model_h));
-        int crop_w = static_cast<int>(std::round(valid_w * static_cast<float>(result.masks[i].width) / model_w));
-        int crop_h = static_cast<int>(std::round(valid_h * static_cast<float>(result.masks[i].height) / model_h));
-
-        crop_x = std::max(0, std::min(crop_x, model_mask.cols - 1));
-        crop_y = std::max(0, std::min(crop_y, model_mask.rows - 1));
-        crop_w = std::max(1, std::min(crop_w, model_mask.cols - crop_x));
-        crop_h = std::max(1, std::min(crop_h, model_mask.rows - crop_y));
-
-        cv::Mat valid_mask = model_mask(cv::Rect(crop_x, crop_y, crop_w, crop_h));
-        cv::Mat float_mask;
-        cv::resize(valid_mask, float_mask, image.size(), 0, 0, cv::INTER_LINEAR);
-
+        // C++ 后处理已在 GPU 上按 stretch / letterbox 几何恢复原图尺寸的二值掩码；
+        // 优先直接使用 image_masks，缺失时再按老逻辑从低分辨率 mask 恢复。
         cv::Mat mask_image;
-        cv::threshold(float_mask, mask_image, 0.5, 255, cv::THRESH_BINARY);
-        mask_image.convertTo(mask_image, CV_8UC1);
+        if (!result.image_masks.empty() &&
+            result.image_mask_width == im_w && result.image_mask_height == im_h &&
+            result.image_masks.size() >= (i + 1) * static_cast<size_t>(im_w) * im_h) {
+            const uint8_t* src = result.image_masks.data() + i * static_cast<size_t>(im_w) * im_h;
+            cv::Mat        binary(im_h, im_w, CV_8UC1, const_cast<uint8_t*>(src));
+            binary.convertTo(mask_image, CV_8UC1, 255.0);
+        } else {
+            cv::Mat model_mask(result.masks[i].height, result.masks[i].width, CV_32FC1, result.masks[i].data.data());
+
+            int   model_w = result.masks[i].width * 4;
+            int   model_h = result.masks[i].height * 4;
+            float scale   = std::min(static_cast<float>(model_w) / im_w, static_cast<float>(model_h) / im_h);
+            int   valid_w = static_cast<int>(std::round(scale * im_w));
+            int   valid_h = static_cast<int>(std::round(scale * im_h));
+            int   offset_x = (model_w - valid_w) / 2;
+            int   offset_y = (model_h - valid_h) / 2;
+
+            int crop_x = static_cast<int>(std::round(offset_x * static_cast<float>(result.masks[i].width) / model_w));
+            int crop_y = static_cast<int>(std::round(offset_y * static_cast<float>(result.masks[i].height) / model_h));
+            int crop_w = static_cast<int>(std::round(valid_w * static_cast<float>(result.masks[i].width) / model_w));
+            int crop_h = static_cast<int>(std::round(valid_h * static_cast<float>(result.masks[i].height) / model_h));
+
+            crop_x = std::max(0, std::min(crop_x, model_mask.cols - 1));
+            crop_y = std::max(0, std::min(crop_y, model_mask.rows - 1));
+            crop_w = std::max(1, std::min(crop_w, model_mask.cols - crop_x));
+            crop_h = std::max(1, std::min(crop_h, model_mask.rows - crop_y));
+
+            cv::Mat valid_mask = model_mask(cv::Rect(crop_x, crop_y, crop_w, crop_h));
+            cv::Mat float_mask;
+            cv::resize(valid_mask, float_mask, image.size(), 0, 0, cv::INTER_LINEAR);
+
+            cv::threshold(float_mask, mask_image, 0.5, 255, cv::THRESH_BINARY);
+            mask_image.convertTo(mask_image, CV_8UC1);
+        }
 
         // 创建一个与原图大小相同的颜色图像
         cv::Mat color_image(image.size(), image.type(), cv::Scalar(251, 81, 163));

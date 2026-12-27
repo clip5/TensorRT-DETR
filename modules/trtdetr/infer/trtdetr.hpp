@@ -18,6 +18,7 @@
 #endif
 
 #include <array>
+#include <cstdint>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -324,8 +325,11 @@ struct TRTDETRAPI OBBRes : public BaseRes {
  * @brief 分割结果结构体，继承自基础结果结构体，增加矩形框和掩码信息
  */
 struct TRTDETRAPI SegmentRes : public BaseRes {
-    std::vector<Box>  boxes;  // < 分割结果的矩形框
-    std::vector<Mask> masks;  // < 分割结果的掩码
+    std::vector<Box>     boxes;     // < 分割结果的矩形框
+    std::vector<Mask>    masks;     // < 分割结果的低分辨率掩码
+    std::vector<uint8_t> image_masks;      // < 恢复至原图尺寸的二值掩码（扁平存储，值 0/1）
+    int                  image_mask_width  = 0;  // < image_masks 的单张宽度
+    int                  image_mask_height = 0;  // < image_masks 的单张高度
 
     /**
      * @brief 默认构造函数
@@ -570,6 +574,15 @@ public:
     std::tuple<std::string, std::string, std::string> performanceReport();
 
 protected:
+    /**
+     * @brief 内部构造函数：为 GPU 后处理任务保留输出张量在显存中
+     *
+     * @param trt_engine_file TensorRT 引擎文件路径
+     * @param infer_option 推理选项
+     * @param keep_outputs_on_device 是否跳过整张量 D2H，由后处理按需回传结果
+     */
+    BaseModel(const std::string& trt_engine_file, const InferOption& infer_option, bool keep_outputs_on_device);
+
     class Impl;                   // 前向声明实现类
     std::unique_ptr<Impl> impl_;  // 隐藏实现细节;
 };

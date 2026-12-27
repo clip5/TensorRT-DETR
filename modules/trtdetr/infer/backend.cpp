@@ -192,10 +192,13 @@ void TrtBackend::queryTensors() {
             shape = image_shape;
         }
 
-        // 输入用 Device 显存（数据由 kernel 写入）；输出与辅助输入按 staging 策略
+        // 输入用 Device 显存（数据由 kernel 写入）；输出与辅助输入按 staging 策略，
+        // 但 GPU 后处理任务（segment/semseg）需要输出常驻显存，跳过整张量 D2H
         const bool is_image_input = io.input && i == image_input_index_;
-        tensor_infos.emplace_back(io.name, shape, io.dtype, io.input,
-                                  is_image_input ? MemoryType::Device : staging_type_);
+        const MemoryType mem_type = is_image_input ? MemoryType::Device
+                                  : (io.input ? staging_type_
+                                              : (infer_config.keep_outputs_on_device ? MemoryType::Device : staging_type_));
+        tensor_infos.emplace_back(io.name, shape, io.dtype, io.input, mem_type);
     }
 
     if (output_indices_.empty()) {
@@ -279,7 +282,7 @@ void TrtBackend::captureGraph() {
         throw std::runtime_error("captureGraph: enqueue failed");
     }
 
-    // 回传段：所有输出张量拷回主机
+    // 回传段：需要主机读取的输出拷回主机（GPU 后处理任务的输出常驻显存，此步为空操作）
     for (auto& info : tensor_infos) {
         if (!info.input) info.buffer().deviceToHost(stream);
     }

@@ -51,6 +51,15 @@ cmake --build build -j$(nproc)
 
    - `--gla plugin`：GLA 用插件节点表达（**fp16 必需**；`linear_attention`/`primitive` 路径仅支持 fp32，因为 GLA 输出在后续 RMSNorm 处 fp16 溢出，插件内融合了该 norm）。
    - `--postproc`：把任务后处理烧入 engine。检测输出 `labels/boxes/scores`，分割输出 `labels/boxes/scores/masks`，姿态输出 `scores/labels/keypoints`，OBB 输出 `labels/boxes/scores`。
+   - 语义分割与深度估计**不使用 `--postproc`**（导出 raw 输出）：语义分割输出 `pred_sem_seg` logits `[B, C, H, W]`，深度估计输出 `pred_depth` `[B, H, W]`。导出时去掉 `--postproc` 即可：
+
+     ```bash
+     python tensorrt_plugin/export_onnx.py \
+       -c configs/semseg/cityscapes_finetune/gtrsemseg_s.yml \
+       --resume weights/semseg/gtrsemseg_s_cityscapes.pth \
+       -o gtrsemseg_s.onnx --gla plugin --dtype fp16
+     ```
+
    - 各任务 config / 权重对应关系（权重在 HF 仓库 `Phoenix8125/GTR`）：
 
    | 任务 | config | 权重 | 本项目 task |
@@ -59,7 +68,8 @@ cmake --build build -j$(nproc)
    | 实例分割 | `configs/seg/coco_seg_finetune/gtrseg_{s,m,l,x}.yml` | `seg/gtrseg_{s,m,l,x}_coco.pth` | `segment` |
    | 姿态 | `configs/pose/coco_pose_finetune/gtrpose_{s,m,l,x}.yml` | `pose/gtrpose_{s,m,l,x}_coco.pth` | `pose` |
    | 旋转框 | `configs/obb/dota_finetune/gtrobb_{s,m,l,x}.yml` | `obb/gtrobb_{s,m,l,x}_dota.pth` | `obb` |
-   | 深度 | `configs/depth/pretrain/gtrdepth_{s,m,l,x}.yml` | `depth/gtrdepth_{s,m,l,x}.pth` | 暂无（见下文） |
+   | 语义分割 | `configs/semseg/cityscapes_finetune/gtrsemseg_{s,m,l,x}.yml` | `semseg/gtrsemseg_{s,m,l,x}_cityscapes.pth` | `semseg` |
+   | 深度 | `configs/depth/pretrain/gtrdepth_{s,m,l,x}.yml` | `depth/gtrdepth_{s,m,l,x}.pth` | `depth` |
 
 ## 三、构建 engine
 
@@ -80,19 +90,26 @@ trtexec \
 本项目自动识别 GTR 引擎的输出布局（labels 为 float/int、boxes/scores 为 fp16 均可），无需额外配置。**注意 GTR 训练/评估时采用直接拉伸预处理（无 letterbox 填充），加载 engine 时必须加 `stretch=True`**，否则深度/语义分割等密集预测结果会偏移：
 
 ```python
-from trtdetr import TRTDETR
+from trtdetr import TRTDETR, visualize_depth, visualize_semseg
 
-det = TRTDETR("gtr_s.engine", task="detect")
-seg = TRTDETR("gtrseg_s.engine", task="segment")
-pose = TRTDETR("gtrpose_s.engine", task="pose")
-obb = TRTDETR("gtrobb_s.engine", task="obb")
+det = TRTDETR("gtr_s.engine", task="detect", stretch=True)
+seg = TRTDETR("gtrseg_s.engine", task="segment", stretch=True)
+pose = TRTDETR("gtrpose_s.engine", task="pose", stretch=True)
+obb = TRTDETR("gtrobb_s.engine", task="obb", stretch=True)
 sem = TRTDETR("gtrsemseg_s.engine", task="semseg", stretch=True)   # 返回 SemSegRes：labels[H,W] 逐像素类别
 dep = TRTDETR("gtrdepth_s.engine", task="depth", stretch=True)     # 返回 DepthRes：depth[H,W] 逐像素深度（米）
+
+import cv2
+
+image = cv2.imread("assets/images/bus.jpg")
+sem_res = sem.predict(image)
+overlay = visualize_semseg(sem_res, image)        # Cityscapes 19 类叠加，最近邻映射回原图
+depth_res = dep.predict(image)
+heatmap = visualize_depth(depth_res, image, overlay=True)  # 深度热力图，可选叠加原图
 ```
 
-语义分割（`semseg`）输出 `pred_sem_seg` logits `[1, C, H, W]`，库内 argmax 为类别标签图（Cityscapes 为 19 类，trainId 顺序）；深度估计（`depth`）输出 `pred_depth` `[1, H, W]`，单位为米。两者均为模型输入分辨率的整图结果，映射回原图需自行 resize（语义分割用最近邻，深度用线性插值）。
+语义分割（`semseg`）输出 `pred_sem_seg` logits `[1, C, H, W]`，库内 argmax 为类别标签图（Cityscapes 为 19 类，trainId 顺序）；深度估计（`depth`）输出 `pred_depth` `[1, H, W]`，单位为米。两者均为模型输入分辨率的整图结果；`visualize_semseg` / `visualize_depth` 会自动按最近邻 / 双线性插值映射回原图分辨率，自定义可视化时也需分别使用这两种插值方式 resize。
 
 ## 五、已知问题
 
 - **TRT 10.16.1.11 + RTX 50 系（sm_120）**：decoder 中的 GridSample 在部分构建下输出错误结果（GTR issue #4，疑似 TRT bug）。遇到输出异常时优先检查 TRT 版本；GTR 仓库的 FP16 NaN 问题（issue #3）已在其 kernel 中修复，vendored 源码已包含修复。
-- 语义分割（gtrsemseg）与深度不在本库五个 task 内，导出验证方式同检测（trtexec + 自行后处理）。

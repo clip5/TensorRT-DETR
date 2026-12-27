@@ -9,6 +9,7 @@
  *
  */
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -19,6 +20,7 @@
 #include <vector_functions.hpp>
 
 #include "backend.hpp"
+#include "postprocess.hpp"
 #include "utils/common.hpp"
 
 namespace trtdetr {
@@ -35,6 +37,72 @@ int labelAt(TensorInfo& tensor, int batch, int i) {
             return static_cast<int>(static_cast<const int64_t*>(tensor.buffer().host())[offset]);
         case nvinfer1::DataType::kFLOAT:
             return static_cast<int>(static_cast<const float*>(tensor.buffer().host())[offset]);
+        default:
+            throw std::runtime_error(MAKE_ERROR_MESSAGE("unsupported labels dtype"));
+    }
+}
+
+size_t dataTypeByteSize(nvinfer1::DataType dtype) {
+    switch (dtype) {
+        case nvinfer1::DataType::kINT64: return sizeof(int64_t);
+        case nvinfer1::DataType::kINT32:
+        case nvinfer1::DataType::kFLOAT: return sizeof(float);
+        case nvinfer1::DataType::kHALF: return sizeof(__half);
+        default:
+            throw std::runtime_error(MAKE_ERROR_MESSAGE("unsupported tensor dtype for device postprocess"));
+    }
+}
+
+/// 从显存输出切片拷贝浮点数据到主机（fp16 仅在主机侧做小规模转换，避免整张量转换）
+void copyDeviceFloatSlice(TensorInfo& tensor, size_t offset_elems, size_t count,
+                          std::vector<float>& dst, cudaStream_t stream) {
+    dst.resize(count);
+    const uint8_t* src = static_cast<const uint8_t*>(tensor.buffer().device()) +
+                         offset_elems * dataTypeByteSize(tensor.dtype());
+    if (tensor.dtype() == nvinfer1::DataType::kFLOAT) {
+        checkCuda(cudaMemcpyAsync(dst.data(), src, count * sizeof(float), cudaMemcpyDeviceToHost, stream),
+                  "cudaMemcpyAsync(device float slice)");
+        checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize(device float slice)");
+    } else if (tensor.dtype() == nvinfer1::DataType::kHALF) {
+        std::vector<__half> tmp(count);
+        checkCuda(cudaMemcpyAsync(tmp.data(), src, count * sizeof(__half), cudaMemcpyDeviceToHost, stream),
+                  "cudaMemcpyAsync(device half slice)");
+        checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize(device half slice)");
+        for (size_t i = 0; i < count; ++i) dst[i] = __half2float(tmp[i]);
+    } else {
+        throw std::runtime_error(MAKE_ERROR_MESSAGE("unsupported float tensor dtype"));
+    }
+}
+
+/// 从显存输出切片拷贝标签到主机（int64 / int32 / float 统一转 int）
+void copyDeviceLabelSlice(TensorInfo& tensor, size_t offset_elems, size_t count,
+                          std::vector<int>& dst, cudaStream_t stream) {
+    dst.resize(count);
+    const uint8_t* src = static_cast<const uint8_t*>(tensor.buffer().device()) +
+                         offset_elems * dataTypeByteSize(tensor.dtype());
+    switch (tensor.dtype()) {
+        case nvinfer1::DataType::kINT32: {
+            checkCuda(cudaMemcpyAsync(dst.data(), src, count * sizeof(int32_t), cudaMemcpyDeviceToHost, stream),
+                      "cudaMemcpyAsync(device int32 labels)");
+            checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize(device int32 labels)");
+            break;
+        }
+        case nvinfer1::DataType::kINT64: {
+            std::vector<int64_t> tmp(count);
+            checkCuda(cudaMemcpyAsync(tmp.data(), src, count * sizeof(int64_t), cudaMemcpyDeviceToHost, stream),
+                      "cudaMemcpyAsync(device int64 labels)");
+            checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize(device int64 labels)");
+            for (size_t i = 0; i < count; ++i) dst[i] = static_cast<int>(tmp[i]);
+            break;
+        }
+        case nvinfer1::DataType::kFLOAT: {
+            std::vector<float> tmp(count);
+            checkCuda(cudaMemcpyAsync(tmp.data(), src, count * sizeof(float), cudaMemcpyDeviceToHost, stream),
+                      "cudaMemcpyAsync(device float labels)");
+            checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize(device float labels)");
+            for (size_t i = 0; i < count; ++i) dst[i] = static_cast<int>(tmp[i]);
+            break;
+        }
         default:
             throw std::runtime_error(MAKE_ERROR_MESSAGE("unsupported labels dtype"));
     }
@@ -155,8 +223,12 @@ public:
     Impl()  = default;
     ~Impl() = default;
 
-    Impl(const std::string& trt_engine_file, const InferOption& infer_option)
-        : backend_(std::make_unique<TrtBackend>(trt_engine_file, infer_option.impl_->getInferConfig())) {
+    Impl(const std::string& trt_engine_file, const InferOption& infer_option, bool keep_outputs_on_device = false)
+        : backend_(std::make_unique<TrtBackend>(trt_engine_file, [&] {
+              InferConfig config               = infer_option.impl_->getInferConfig();
+              config.keep_outputs_on_device    = keep_outputs_on_device;
+              return config;
+          }())) {
         if (backend_->infer_config.enable_performance_report) {
             infer_gpu_trace_ = std::make_unique<GpuTimer>(backend_->stream);
             infer_cpu_trace_ = std::make_unique<CpuTimer>();
@@ -720,8 +792,8 @@ public:
         obb_slots_resolved_ = true;
     }
 
-    // SegmentModel 的后处理方法实现
-    SegmentRes postProcessSegment(int idx) {
+    // SegmentModel 的后处理方法实现：小张量回传主机筛选，mask 由 GPU 筛选并在原图尺寸上恢复
+    SegmentRes postProcessSegment(int idx, int image_width, int image_height) {
         resolveSegmentSlots();
         auto& class_tensor = out(seg_label_slot_);
         auto& box_tensor   = out(seg_box_slot_);
@@ -729,13 +801,21 @@ public:
         auto& mask_tensor  = out(seg_mask_slot_);
         int   mask_height  = mask_tensor.shape.d[2];
         int   mask_width   = mask_tensor.shape.d[3];
+        const size_t plane = static_cast<size_t>(mask_height) * mask_width;
 
-        int    max_num   = box_tensor.shape.d[1];
-        int    box_size  = box_tensor.shape.d[2];
-        float* boxes     = backend_->hostFloatView(box_tensor) + idx * max_num * box_size;
-        float* scores    = backend_->hostFloatView(score_tensor) + idx * score_tensor.shape.d[1];
-        float* masks     = backend_->hostFloatView(mask_tensor) + idx * mask_tensor.shape.d[1] * mask_height * mask_width;
+        int    max_num    = box_tensor.shape.d[1];
+        int    box_size   = box_tensor.shape.d[2];
         float  conf_thresh = backend_->infer_config.config.conf_thresh;
+
+        std::vector<float> boxes;
+        std::vector<float> scores;
+        std::vector<int>   classes;
+        copyDeviceFloatSlice(box_tensor, static_cast<size_t>(idx) * max_num * box_size,
+                             static_cast<size_t>(max_num) * box_size, boxes, backend_->stream);
+        copyDeviceFloatSlice(score_tensor, static_cast<size_t>(idx) * score_tensor.shape.d[1],
+                             max_num, scores, backend_->stream);
+        copyDeviceLabelSlice(class_tensor, static_cast<size_t>(idx) * class_tensor.shape.d[1],
+                             max_num, classes, backend_->stream);
 
         // 带 orig_target_sizes 时 boxes 已是原图像素坐标
         const bool pixels    = outputsInPixels();
@@ -745,10 +825,14 @@ public:
 
         SegmentRes result;
         result.num = 0;
+        result.image_mask_width  = image_width;
+        result.image_mask_height = image_height;
         result.boxes.reserve(max_num);
         result.scores.reserve(max_num);
         result.classes.reserve(max_num);
         result.masks.reserve(max_num);
+        std::vector<int> selected_indices;
+        selected_indices.reserve(max_num);
 
         for (int i = 0; i < max_num; ++i) {
             if (scores[i] <= conf_thresh) continue;
@@ -767,15 +851,76 @@ public:
 
             result.boxes.emplace_back(Box{left, top, right, bottom});
             result.scores.push_back(scores[i]);
-            result.classes.push_back(labelAt(class_tensor, idx, i));
-
-            Mask mask(mask_width, mask_height);
-            // Directly copy all mask data without edge cropping
-            int start_idx = i * mask_height * mask_width;
-            std::memcpy(mask.data.data(), masks + start_idx, mask_height * mask_width * sizeof(float));
-
-            result.masks.emplace_back(std::move(mask));
+            result.classes.push_back(classes[i]);
+            selected_indices.push_back(i);
             ++result.num;
+        }
+
+        if (!selected_indices.empty()) {
+            const size_t selected_count = selected_indices.size();
+            const size_t total_elems    = selected_count * plane;
+            seg_index_scratch_.allocate(selected_count * sizeof(int));
+            seg_mask_scratch_.allocate(total_elems * sizeof(float));
+
+            checkCuda(cudaMemcpyAsync(seg_index_scratch_.device(), selected_indices.data(),
+                                      selected_count * sizeof(int), cudaMemcpyHostToDevice, backend_->stream),
+                      "cudaMemcpyAsync(selected mask indices)");
+
+            const bool   masks_half      = mask_tensor.dtype() == nvinfer1::DataType::kHALF;
+            const size_t mask_elem_bytes = masks_half ? sizeof(__half) : sizeof(float);
+            const uint8_t* masks = static_cast<const uint8_t*>(mask_tensor.buffer().device()) +
+                                   static_cast<size_t>(idx) * mask_tensor.shape.d[1] * plane * mask_elem_bytes;
+            cudaSelectMasks(masks, masks_half,
+                            static_cast<const int*>(seg_index_scratch_.device()),
+                            static_cast<int>(selected_count), static_cast<int>(plane),
+                            static_cast<float*>(seg_mask_scratch_.device()), backend_->stream);
+
+            // 按实际预处理几何将低分辨率掩码映射回原图：stretch 直接缩放整张掩码，
+            // letterbox 则先裁剪出有效内容区域再缩放
+            const bool stretch = backend_->has_orig_size_input_ || backend_->infer_config.stretch_preprocess;
+            int        crop_x = 0, crop_y = 0, crop_w = mask_width, crop_h = mask_height;
+            if (!stretch) {
+                const float scale = std::min(static_cast<float>(width) / image_width,
+                                             static_cast<float>(height) / image_height);
+                const int valid_w = static_cast<int>(std::round(scale * image_width));
+                const int valid_h = static_cast<int>(std::round(scale * image_height));
+                const int offset_x = (width - valid_w) / 2;
+                const int offset_y = (height - valid_h) / 2;
+                crop_x = static_cast<int>(std::round(static_cast<float>(offset_x) * mask_width / width));
+                crop_y = static_cast<int>(std::round(static_cast<float>(offset_y) * mask_height / height));
+                crop_w = static_cast<int>(std::round(static_cast<float>(valid_w) * mask_width / width));
+                crop_h = static_cast<int>(std::round(static_cast<float>(valid_h) * mask_height / height));
+                crop_x = std::clamp(crop_x, 0, mask_width - 1);
+                crop_y = std::clamp(crop_y, 0, mask_height - 1);
+                crop_w = std::clamp(crop_w, 1, mask_width - crop_x);
+                crop_h = std::clamp(crop_h, 1, mask_height - crop_y);
+            }
+
+            const size_t image_elems = selected_count * static_cast<size_t>(image_width) * image_height;
+            seg_image_mask_scratch_.allocate(image_elems * sizeof(uint8_t));
+            cudaResizeBinaryMasks(static_cast<const float*>(seg_mask_scratch_.device()),
+                                  static_cast<int>(selected_count), mask_height, mask_width,
+                                  crop_x, crop_y, crop_w, crop_h,
+                                  static_cast<uint8_t*>(seg_image_mask_scratch_.device()),
+                                  image_height, image_width, backend_->stream);
+
+            std::vector<uint8_t> host_image_masks(image_elems);
+            checkCuda(cudaMemcpyAsync(host_image_masks.data(), seg_image_mask_scratch_.device(),
+                                      image_elems * sizeof(uint8_t), cudaMemcpyDeviceToHost, backend_->stream),
+                      "cudaMemcpyAsync(restored masks)");
+
+            std::vector<float> host_masks(total_elems);
+            checkCuda(cudaMemcpyAsync(host_masks.data(), seg_mask_scratch_.device(),
+                                      total_elems * sizeof(float), cudaMemcpyDeviceToHost, backend_->stream),
+                      "cudaMemcpyAsync(selected masks)");
+            checkCuda(cudaStreamSynchronize(backend_->stream), "cudaStreamSynchronize(selected masks)");
+
+            for (size_t i = 0; i < selected_count; ++i) {
+                Mask mask(mask_width, mask_height);
+                std::memcpy(mask.data.data(), host_masks.data() + i * plane, plane * sizeof(float));
+                result.masks.emplace_back(std::move(mask));
+            }
+            result.image_masks = std::move(host_image_masks);
         }
 
         return result;
@@ -901,34 +1046,33 @@ public:
         pose_slots_resolved_ = true;
     }
 
-    // SemSegModel 的后处理方法实现：逐像素 logits [B, C, H, W] -> argmax 标签图
+    // SemSegModel 的后处理方法实现：GPU 对 logits [B, C, H, W] 逐像素 argmax，仅回传标签图
     SemSegRes postProcessSemSeg(int idx) {
         resolveSemSegSlot();
         auto& logits_tensor = out(semseg_logits_slot_);
-        const auto& d = logits_tensor.shape;
+        const auto& d       = logits_tensor.shape;
 
-        const int num_classes = d.d[1];
-        const int h = d.d[2];
-        const int w = d.d[3];
-        const float* logits = backend_->hostFloatView(logits_tensor) + idx * num_classes * h * w;
+        const int    num_classes = d.d[1];
+        const int    h           = d.d[2];
+        const int    w           = d.d[3];
+        const size_t pixels      = static_cast<size_t>(h) * w;
 
-        SemSegRes result(num_classes, w, h, std::vector<int>(h * w));
-        const size_t plane = static_cast<size_t>(h) * w;
-        for (int y = 0; y < h; ++y) {
-            for (int x = 0; x < w; ++x) {
-                int   best_c = 0;
-                float best_v = logits[0 * plane + y * w + x];
-                for (int c = 1; c < num_classes; ++c) {
-                    const float v = logits[c * plane + y * w + x];
-                    if (v > best_v) {
-                        best_v = v;
-                        best_c = c;
-                    }
-                }
-                result.labels[y * w + x] = best_c;
-            }
-        }
-        return result;
+        semseg_label_scratch_.allocate(pixels * sizeof(int));
+
+        const bool   logits_half      = logits_tensor.dtype() == nvinfer1::DataType::kHALF;
+        const size_t logits_elem_bytes = logits_half ? sizeof(__half) : sizeof(float);
+        const uint8_t* logits = static_cast<const uint8_t*>(logits_tensor.buffer().device()) +
+                                static_cast<size_t>(idx) * num_classes * pixels * logits_elem_bytes;
+        cudaSemSegArgmax(logits, logits_half, num_classes, static_cast<int>(pixels),
+                         static_cast<int*>(semseg_label_scratch_.device()), backend_->stream);
+
+        std::vector<int> labels(pixels);
+        checkCuda(cudaMemcpyAsync(labels.data(), semseg_label_scratch_.device(),
+                                  pixels * sizeof(int), cudaMemcpyDeviceToHost, backend_->stream),
+                  "cudaMemcpyAsync(semseg labels)");
+        checkCuda(cudaStreamSynchronize(backend_->stream), "cudaStreamSynchronize(semseg labels)");
+
+        return SemSegRes(num_classes, w, h, std::move(labels));
     }
 
     void resolveSemSegSlot() {
@@ -954,18 +1098,33 @@ public:
         semseg_slot_resolved_ = true;
     }
 
-    // DepthModel 的后处理方法实现：逐像素深度图 [B, H, W]（米）
+    // DepthModel 的后处理方法实现：GPU 完成 fp16->fp32 转换，仅回传最终深度图
     DepthRes postProcessDepth(int idx) {
         resolveDepthSlot();
         auto& depth_tensor = out(depth_map_slot_);
-        const auto& d = depth_tensor.shape;
+        const auto& d       = depth_tensor.shape;
 
-        const int h = d.d[1];
-        const int w = d.d[2];
-        const float* depth = backend_->hostFloatView(depth_tensor) + idx * h * w;
+        const int    h       = d.d[1];
+        const int    w       = d.d[2];
+        const size_t pixels  = static_cast<size_t>(h) * w;
 
-        DepthRes result(w, h, std::vector<float>(depth, depth + h * w));
-        return result;
+        std::vector<float> depth(pixels);
+        const bool   is_half       = depth_tensor.dtype() == nvinfer1::DataType::kHALF;
+        const size_t elem_bytes    = is_half ? sizeof(__half) : sizeof(float);
+        const uint8_t* src = static_cast<const uint8_t*>(depth_tensor.buffer().device()) +
+                             static_cast<size_t>(idx) * pixels * elem_bytes;
+        const void* host_src = src;
+        if (is_half) {
+            depth_scratch_.allocate(pixels * sizeof(float));
+            cudaHalfToFloat(src, static_cast<float*>(depth_scratch_.device()),
+                            static_cast<int>(pixels), backend_->stream);
+            host_src = depth_scratch_.device();
+        }
+        checkCuda(cudaMemcpyAsync(depth.data(), host_src, pixels * sizeof(float),
+                                  cudaMemcpyDeviceToHost, backend_->stream),
+                  "cudaMemcpyAsync(depth map)");
+        checkCuda(cudaStreamSynchronize(backend_->stream), "cudaStreamSynchronize(depth map)");
+        return DepthRes(w, h, std::move(depth));
     }
 
     void resolveDepthSlot() {
@@ -1015,6 +1174,13 @@ private:
 
     bool depth_slot_resolved_{false};
     int  depth_map_slot_{-1};
+
+    // GPU 后处理临时显存（独立于输出缓冲，按需复用）
+    Buffer seg_index_scratch_{MemoryType::Device};
+    Buffer seg_mask_scratch_{MemoryType::Device};
+    Buffer seg_image_mask_scratch_{MemoryType::Device};
+    Buffer semseg_label_scratch_{MemoryType::Device};
+    Buffer depth_scratch_{MemoryType::Device};
 };
 
 BaseModel::BaseModel()  = default;
@@ -1022,6 +1188,9 @@ BaseModel::~BaseModel() = default;
 
 BaseModel::BaseModel(const std::string& trt_engine_file, const InferOption& infer_option)
     : impl_(std::make_unique<Impl>(trt_engine_file, infer_option)) {}
+
+BaseModel::BaseModel(const std::string& trt_engine_file, const InferOption& infer_option, bool keep_outputs_on_device)
+    : impl_(std::make_unique<Impl>(trt_engine_file, infer_option, keep_outputs_on_device)) {}
 
 int BaseModel::batch() const {
     return impl_->batch();
@@ -1122,7 +1291,7 @@ SegmentModel::SegmentModel()  = default;
 SegmentModel::~SegmentModel() = default;
 
 SegmentModel::SegmentModel(const std::string& trt_engine_file, const InferOption& infer_option)
-    : BaseModel(trt_engine_file, infer_option) {}
+    : BaseModel(trt_engine_file, infer_option, true) {}
 
 std::unique_ptr<SegmentModel> SegmentModel::clone() const {
     auto clone_model   = std::make_unique<SegmentModel>();
@@ -1131,10 +1300,10 @@ std::unique_ptr<SegmentModel> SegmentModel::clone() const {
 }
 
 std::vector<SegmentRes> SegmentModel::predict(const std::vector<Image>& images) {
-    auto processImages = [this](size_t num) -> std::vector<SegmentRes> {
+    auto processImages = [this, &images](size_t num) -> std::vector<SegmentRes> {
         std::vector<SegmentRes> results(num);
         for (size_t idx = 0; idx < num; ++idx) {
-            results[idx] = this->impl_->postProcessSegment(idx);
+            results[idx] = this->impl_->postProcessSegment(idx, images[idx].width, images[idx].height);
         }
         return results;
     };
@@ -1180,7 +1349,7 @@ SemSegModel::SemSegModel()  = default;
 SemSegModel::~SemSegModel() = default;
 
 SemSegModel::SemSegModel(const std::string& trt_engine_file, const InferOption& infer_option)
-    : BaseModel(trt_engine_file, infer_option) {}
+    : BaseModel(trt_engine_file, infer_option, true) {}
 
 std::unique_ptr<SemSegModel> SemSegModel::clone() const {
     auto clone_model   = std::make_unique<SemSegModel>();
@@ -1209,7 +1378,7 @@ DepthModel::DepthModel()  = default;
 DepthModel::~DepthModel() = default;
 
 DepthModel::DepthModel(const std::string& trt_engine_file, const InferOption& infer_option)
-    : BaseModel(trt_engine_file, infer_option) {}
+    : BaseModel(trt_engine_file, infer_option, true) {}
 
 std::unique_ptr<DepthModel> DepthModel::clone() const {
     auto clone_model   = std::make_unique<DepthModel>();

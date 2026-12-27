@@ -15,6 +15,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -148,6 +149,23 @@ void bindMaskAccessor(py::class_<trtdetr::SegmentRes, trtdetr::BaseRes>& cls) {
                 py::cast(owner));
         },
         "An array of shape (n, H, W) containing the segmentation masks.");
+
+    cls.def_property_readonly(
+        "image_masks",
+        [](const trtdetr::SegmentRes& r) -> py::array {
+            const size_t h = static_cast<size_t>(r.image_mask_height);
+            const size_t w = static_cast<size_t>(r.image_mask_width);
+            if (h == 0 || w == 0) return py::array_t<uint8_t>();
+            const size_t n = r.image_masks.size() / (h * w);
+            py::array_t<uint8_t> array({static_cast<py::ssize_t>(n),
+                                        static_cast<py::ssize_t>(h),
+                                        static_cast<py::ssize_t>(w)});
+            if (!r.image_masks.empty()) {
+                std::memcpy(array.mutable_data(), r.image_masks.data(), r.image_masks.size());
+            }
+            return array;
+        },
+        "Binary masks restored to the original image size, shape (n, H, W), values 0/1.");
 }
 
 /// 姿态结果导出 (n, m, c) 关键点数组

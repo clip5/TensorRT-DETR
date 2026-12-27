@@ -7,7 +7,7 @@
 [![CUDA](https://img.shields.io/badge/CUDA-11.8%2B-76b900.svg)]()
 [![TensorRT](https://img.shields.io/badge/TensorRT-8.x%20%7C%2010.x-76b900.svg)]()
 
-TensorRT-DETR 是面向 NVIDIA GPU 的 C++/CUDA/TensorRT 推理部署库，提供 C++ 与 Python 两套接口，当前覆盖目标检测、实例分割、语义分割、姿态估计、旋转目标检测、深度估计任务。
+TensorRT-DETR 是面向 NVIDIA GPU 的 C++/CUDA/TensorRT 推理部署库，提供 C++ 与 Python 两套接口，覆盖七类视觉任务：目标检测、实例分割、语义分割、图像分类、姿态估计、旋转目标检测、深度估计。
 
 <div align="center">
   <img src="assets/detect_result.jpg" width="24%">
@@ -19,12 +19,13 @@ TensorRT-DETR 是面向 NVIDIA GPU 的 C++/CUDA/TensorRT 推理部署库，提�
 
 ## ✨ 特性
 
-- 🚀 任务覆盖：检测 / 分割 / 语义分割 / 姿态 / 旋转框 / 深度估计
-- ⚡ 高性能推理内核：CUDA Stream + CUDA Graph 加速、GPU 端 letterbox 预处理
+- 🚀 七类任务：`detect` / `segment` / `semseg` / `classify` / `pose` / `obb` / `depth`
+- 🤖 主流模型开箱即用：EdgeCrafter、RT-DETR、D-FINE、DEIM / DEIMv2、LW-DETR、RF-DETR、YOLO26、RiO-DETR，以及基于 GLA 插件的 GTR
+- ⚡ 高性能推理内核：CUDA Stream + CUDA Graph 加速、GPU 端 letterbox / stretch 预处理
 - 🧠 多种内存策略：Device / Unified / Mapped 按需切换
 - 🔗 C++ 与 Python 双接口，pybind11 wheel 一键安装
-- 📦 输出直接对接 [supervision](https://github.com/roboflow/supervision)，可视化零样板代码
-- 🎯 针对 DETR 系模型（[EdgeCrafter](https://github.com/Intellindust-AI-Lab/EdgeCrafter) 导出）适配：ONNX 仅需 `images` 单输入
+- 📦 检测 / 分割 / 姿态 / 旋转框结果直接对接 [supervision](https://github.com/roboflow/supervision)；语义分割与深度估计提供 `visualize_semseg` / `visualize_depth` 可视化函数
+- 🔌 GTR 的 GLA 插件随构建自动编译（`BUILD_GLA_PLUGIN=ON`），Python 导入时自动注册，无需手动配置环境变量
 
 ## 🚀 快速开始（Python）
 
@@ -42,44 +43,55 @@ result = model.predict(image)
 print(result)
 ```
 
-更多 Python 示例见 [examples/python](examples/python/)。
+更多示例见 [examples/python](examples/python/)。
 
-## 📊 性能
+## 🧭 任务一览
 
-在 RTX 4070 Ti SUPER 上实测（batch=1，FP16 engine，输入 640×640）：
+| 任务 | `task` | C++ 模型类 | Python 返回 | 说明 |
+| --- | --- | --- | --- | --- |
+| 目标检测 | `detect` | `DetectModel` | `sv.Detections` | 自动识别 EdgeDETR / DETRDeploy / RF-DETR / YOLO 输出布局 |
+| 实例分割 | `segment` | `SegmentModel` | `sv.Detections`（含 mask） | |
+| 语义分割 | `semseg` | `SemSegModel` | `SemSegRes`（`labels[H, W]`） | 逐像素 argmax，GTR 为 Cityscapes 19 类 |
+| 图像分类 | `classify` | `ClassifyModel` | `sv.Classifications` | |
+| 姿态估计 | `pose` | `PoseModel` | `sv.KeyPoints` | |
+| 旋转目标检测 | `obb` | `OBBModel` | `sv.Detections`（含旋转框） | 自动识别 3 输出 / 4 输出布局 |
+| 深度估计 | `depth` | `DepthModel` | `DepthRes`（`depth[H, W]`，米） | 整图逐像素深度 |
 
-| 任务 | 模型 | 吞吐 (QPS) | CPU 延迟 | GPU 延迟 |
-|------|------|-----------|---------|---------|
-| 检测 | ecdet_s | 239 | 4.18 ms | 4.16 ms |
-| 分割 | ecseg_s | 115 | 8.73 ms | 8.72 ms |
-| 姿态 | ecpose_s | 255 | 3.92 ms | 3.91 ms |
-| 旋转框 | rtdetrv2_obb_hgnetv2_s | 413 | 2.42 ms | 2.40 ms |
+> 语义分割与深度估计返回模型输入分辨率的原始结果；`visualize_semseg` 使用最近邻、`visualize_depth` 使用双线性插值映射回原图分辨率。
 
-## 📑 目录
+<details>
+<summary>语义分割 / 深度估计（GTR）示例</summary>
 
-- [TensorRT-DETR](#tensorrt-detr)
-  - [✨ 特性](#-特性)
-  - [🚀 快速开始（Python）](#-快速开始python)
-  - [📊 性能](#-性能)
-  - [📑 目录](#-目录)
-  - [依赖](#依赖)
-  - [🔨 编译安装](#-编译安装)
-  - [📦 模型转换](#-模型转换)
-  - [🧩 C++ 示例](#-c-示例)
-  - [🐍 Python 使用](#-python-使用)
-  - [🔧 C++ 使用](#-c-使用)
-  - [许可证](#许可证)
-  - [🙏 致谢](#-致谢)
+```python
+import cv2
+from trtdetr import TRTDETR, visualize_depth, visualize_semseg
 
-## 依赖
+image = cv2.imread("image.jpg")
 
-- CUDA
-- TensorRT
-- CMake >= 3.18
-- C++17 编译器
-- Python 绑定可选依赖：Python Development、pybind11、pip
+sem_model = TRTDETR("gtrsemseg_s.engine", task="semseg", stretch=True)
+sem_res = sem_model.predict(image)          # SemSegRes：labels[H, W] 逐像素类别
+overlay = visualize_semseg(sem_res, image)  # Cityscapes 19 类叠加可视化
+
+depth_model = TRTDETR("gtrdepth_s.engine", task="depth", stretch=True)
+depth_res = depth_model.predict(image)      # DepthRes：depth[H, W] 逐像素深度（米）
+heatmap = visualize_depth(depth_res, image, overlay=True)
+```
+
+</details>
+
+<details>
+<summary>常用推理选项</summary>
+
+- `detect_variant`：仅 `task="detect"` 生效，可选 `auto` / `detr` / `detrdeploy` / `rfdetr` / `yolo`；引擎张量命名不标准时可显式指定（官方 RT-DETR / D-FINE / DEIM / LW-DETR 用 `detrdeploy`）。
+- `stretch=True`：直接拉伸到模型输入尺寸（不做 letterbox 填充），GTR 等训练时采用拉伸预处理的模型必须开启。
+- `input_size=(w, h)`：强制固定预处理分辨率，仅适用于真实输入尺寸恒定的场景（如视频），不改变模型原生输入尺寸。
+- `mean` / `std`：自定义归一化参数，必须成对传入。
+
+</details>
 
 ## 🔨 编译安装
+
+依赖 CUDA、TensorRT、CMake >= 3.18、C++17 编译器；Python 绑定还需要 Python Development、pybind11、pip。
 
 仅编译 C++ 库：
 
@@ -92,6 +104,9 @@ cmake --build build -j$(nproc) --config Release --target install
 
 编译 Python 绑定并生成 wheel：
 
+<details>
+<summary>编译 Python 绑定（wheel）</summary>
+
 ```bash
 pip install "pybind11[global]"
 cmake -S . -B build \
@@ -102,61 +117,24 @@ cmake --build build -j$(nproc) --config Release
 pip install dist/trtdetr-*.whl
 ```
 
-启用 `BUILD_PYTHON=ON` 后，构建会生成 `dist/trtdetr-*.whl`
+</details>
 
-> [GTR](https://github.com/Intellindust-AI-Lab/GTR) 模型的 GLA 插件随构建自动编译（`BUILD_GLA_PLUGIN=ON`），插件编译与模型转换详见 [assets/export/gtr.md](assets/export/gtr.md)。
+> [GTR](https://github.com/Intellindust-AI-Lab/GTR) 的 GLA 插件随构建自动编译（`BUILD_GLA_PLUGIN=ON`，默认开启），插件编译与模型转换详见 [assets/export/gtr.md](assets/export/gtr.md)。
+
+C++ 示例的编译与开关说明见 [examples/README.md](examples/README.md)。
 
 ## 📦 模型转换
 
-本项目支持的模型主要基于 [EdgeCrafter](https://github.com/Intellindust-AI-Lab/EdgeCrafter) 转换得到。转换模型时，对 EdgeCrafter 的 Python 导出流程做了部分修改，参考 [assets/export_onnx.py](assets/export_onnx.py) 脚本：导出的 ONNX 仅保留图像输入 `images`，不再额外输入原图尺寸等信息。
+完整的模型支持列表与转换步骤见 [assets/export/README.md](assets/export/README.md)：
 
-同时也原生支持官方 [RT-DETR](https://github.com/lyuwenyu/RT-DETR)、[D-FINE](https://github.com/Peterande/D-FINE)、[DEIM / DEIMv2](https://github.com/ShihuaHuang95/DEIM)、[LW-DETR](https://github.com/Atten4Vis/LW-DETR) 等导出的双输入引擎（`images` + `orig_target_sizes`）：后端会自动填充每张原图的宽高，预处理按官方方式直接拉伸（无填充），并直接使用模型输出的原图像素坐标（`DetectVariant::DETRDeploy`，Auto 自动识别）。RF-DETR 与 YOLO26 端到端输出同样支持。
+- **单输入 ONNX（`images` → `labels/boxes/scores`）**：RF-DETR、YOLO26、RiO-DETR（OBB）等，导出后直接用 `trtexec` 构建 engine。
+- **官方双输入 ONNX（`images` + `orig_target_sizes`）**：RT-DETR、D-FINE、DEIM / DEIMv2、LW-DETR、EdgeCrafter 等，后端自动填充每张原图宽高，预处理按官方方式直接拉伸，并直接输出原图像素坐标（`DetectVariant::DETRDeploy`，Auto 自动识别）。
+- **EdgeCrafter 单输入导出**：可使用本仓库修改的 [assets/export/export_onnx.py](assets/export/export_onnx.py)，导出的 ONNX 仅保留 `images` 输入。
+- **GTR**：覆盖检测 / 实例分割 / 姿态 / 旋转框 / 语义分割 / 深度估计，需要 GLA 插件；导出、构建 engine 及 `stretch=True` 推理说明见 [assets/export/gtr.md](assets/export/gtr.md)。
 
-此外，旋转目标检测基于 [RiO-DETR](https://github.com/RicePasteM/RiO-DETR)，其官方 ONNX 为单输入 `labels/boxes/scores` 三输出，可直接用 `trtexec` 构建 engine，转换说明见 [assets/export/README.md](assets/export/README.md)。
+## 📊 性能
 
-导出 ONNX 后，可继续使用 TensorRT 工具链构建 engine，再由本项目进行推理部署。
-
-[GTR](https://github.com/Intellindust-AI-Lab/GTR)（检测 / 实例分割 / 姿态 / 旋转框 / 深度估计）的插件编译与完整转换流程见 [assets/export/gtr.md](assets/export/gtr.md)。
-
-## 🧩 C++ 示例
-
-从仓库根目录统一编译示例：
-
-```bash
-cmake -S . -B build \
-  -DTRT_PATH=/path/to/tensorrt \
-  -DBUILD_EXAMPLES=ON
-cmake --build build -j$(nproc) --config Release --target detect segment pose obb mutli_thread
-```
-
-也可以按需关闭部分示例：
-
-```bash
-cmake -S . -B build \
-  -DTRT_PATH=/path/to/tensorrt \
-  -DBUILD_EXAMPLES=ON \
-  -DBUILD_EXAMPLE_DETECT=ON \
-  -DBUILD_EXAMPLE_SEGMENT=OFF \
-  -DBUILD_EXAMPLE_POSE=OFF \
-  -DBUILD_EXAMPLE_OBB=OFF \
-  -DBUILD_EXAMPLE_MULTI_THREAD=OFF
-```
-
-更多说明见 [examples/README.md](examples/README.md)。
-
-## 🐍 Python 使用
-
-```python
-import cv2
-from trtdetr import TRTDETR
-
-model = TRTDETR("model.engine", task="detect", profile=True, swap_rb=True, conf_thresh=0.25)
-image = cv2.imread("image.jpg")
-result = model.predict(image)
-print(result)
-```
-
-Python 示例见 [examples/python](examples/python/)。
+在 RTX 4070 Ti SUPER 上实测（batch=1，FP16 engine，输入 640×640）的数据已移至独立文档：[assets/performance.md](assets/performance.md)，其中也包含复现方法。
 
 ## 🔧 C++ 使用
 
@@ -180,14 +158,12 @@ int main() {
 }
 ```
 
-cpp示例见 [examples/cpp](examples/cpp/)。
-
-## 许可证
-
-本项目基于 [TensorRT-YOLO](https://github.com/laugh12321/TensorRT-YOLO)（GPL-3.0）修改而来，并遵循 **GPL-3.0** 许可证发布，详见 [LICENSE](LICENSE)。
+C++ 示例见 [examples/cpp](examples/cpp/)。
 
 ## 🙏 致谢
 
-项目的工程结构、TensorRT 运行时封装、GPU 预处理与内存管理等部分基于 [TensorRT-YOLO](https://github.com/laugh12321/TensorRT-YOLO)（Copyright (c) 2025 laugh12321，GPL-3.0）修改而来，在此致谢。
-
-模型转换主要使用 [EdgeCrafter](https://github.com/Intellindust-AI-Lab/EdgeCrafter)。感谢相关开源项目对 TensorRT 部署生态的贡献。
+- [TensorRT-YOLO](https://github.com/laugh12321/TensorRT-YOLO)（Copyright (c) 2025 laugh12321，GPL-3.0）：项目的工程结构、TensorRT 运行时封装、GPU 预处理与内存管理等部分基于该项目修改而来。
+- [EdgeCrafter](https://github.com/Intellindust-AI-Lab/EdgeCrafter)：检测 / 实例分割 / 姿态 / 旋转目标检测模型及 ONNX 导出流程。
+- [GTR](https://github.com/Intellindust-AI-Lab/GTR)：GTR 模型及 GLA 算子，`modules/trtdetr/plugins/gla/` 中的 GLA 插件源码 vendored 自该仓库，同时提供语义分割与深度估计支持。
+- 模型与推理生态：[RT-DETR](https://github.com/lyuwenyu/RT-DETR)、[D-FINE](https://github.com/Peterande/D-FINE)、[DEIM / DEIMv2](https://github.com/ShihuaHuang95/DEIM)、[LW-DETR](https://github.com/Atten4Vis/LW-DETR)、[RF-DETR](https://github.com/roboflow/rf-detr)、[ultralytics](https://github.com/ultralytics/ultralytics)、[RiO-DETR](https://github.com/RicePasteM/RiO-DETR)。
+- [supervision](https://github.com/roboflow/supervision)：检测 / 姿态 / 分类结果的数据结构与可视化支持。

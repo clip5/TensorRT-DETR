@@ -7,7 +7,7 @@ English | [简体中文](README.md)
 [![CUDA](https://img.shields.io/badge/CUDA-11.8%2B-76b900.svg)]()
 [![TensorRT](https://img.shields.io/badge/TensorRT-8.x%20%7C%2010.x-76b900.svg)]()
 
-TensorRT-DETR is a C++/CUDA/TensorRT inference deployment library for NVIDIA GPUs. It provides C++ and Python APIs currently covering object detection, instance segmentation, pose estimation, and oriented object detection (OBB).
+TensorRT-DETR is a C++/CUDA/TensorRT inference deployment library for NVIDIA GPUs. It provides C++ and Python APIs covering seven vision tasks: object detection, instance segmentation, semantic segmentation, image classification, pose estimation, oriented object detection (OBB), and depth estimation.
 
 <div align="center">
   <img src="assets/detect_result.jpg" width="24%">
@@ -19,12 +19,13 @@ TensorRT-DETR is a C++/CUDA/TensorRT inference deployment library for NVIDIA GPU
 
 ## ✨ Features
 
-- 🚀 Tasks: Detect / Segment / Pose / OBB (Oriented Bounding Box)
-- ⚡ High-performance inference kernel: CUDA Stream + CUDA Graph acceleration, GPU-side letterbox preprocessing
+- 🚀 Seven tasks: `detect` / `segment` / `semseg` / `classify` / `pose` / `obb` / `depth`
+- 🤖 Ready-to-use support for mainstream models: EdgeCrafter, RT-DETR, D-FINE, DEIM / DEIMv2, LW-DETR, RF-DETR, YOLO26, RiO-DETR, and GTR via the GLA plugin
+- ⚡ High-performance inference kernel: CUDA Stream + CUDA Graph acceleration, GPU-side letterbox / stretch preprocessing
 - 🧠 Multiple memory strategies: Device / Unified / Mapped
 - 🔗 Both C++ and Python APIs, one-click pybind11 wheel install
-- 📦 Outputs plug directly into [supervision](https://github.com/roboflow/supervision) for zero-boilerplate visualization
-- 🎯 Adapted for DETR-family models exported by [EdgeCrafter](https://github.com/Intellindust-AI-Lab/EdgeCrafter): ONNX needs only the single `images` input
+- 📦 Detection / segmentation / pose / OBB outputs plug directly into [supervision](https://github.com/roboflow/supervision); semantic segmentation and depth estimation provide `visualize_semseg` / `visualize_depth` helpers
+- 🔌 The GLA plugin for GTR is compiled automatically with the build (`BUILD_GLA_PLUGIN=ON`) and auto-registered on Python import — no environment variable setup required
 
 ## 🚀 Quick Start (Python)
 
@@ -42,44 +43,55 @@ result = model.predict(image)
 print(result)
 ```
 
-More Python examples are available under [examples/python](examples/python/).
+More examples are available under [examples/python](examples/python/).
 
-## 📊 Performance
+## 🧭 Task Overview
 
-Measured on an RTX 4070 Ti SUPER (batch=1, FP16 engine, 640×640 input):
+| Task | `task` | C++ model class | Python result | Notes |
+| --- | --- | --- | --- | --- |
+| Object detection | `detect` | `DetectModel` | `sv.Detections` | Auto-detects EdgeDETR / DETRDeploy / RF-DETR / YOLO output layouts |
+| Instance segmentation | `segment` | `SegmentModel` | `sv.Detections` (with masks) | |
+| Semantic segmentation | `semseg` | `SemSegModel` | `SemSegRes` (`labels[H, W]`) | Per-pixel argmax; GTR uses 19 Cityscapes classes |
+| Image classification | `classify` | `ClassifyModel` | `sv.Classifications` | |
+| Pose estimation | `pose` | `PoseModel` | `sv.KeyPoints` | |
+| Oriented object detection | `obb` | `OBBModel` | `sv.Detections` (with rotated boxes) | Auto-detects 3-output / 4-output layouts |
+| Depth estimation | `depth` | `DepthModel` | `DepthRes` (`depth[H, W]`, meters) | Dense per-pixel depth |
 
-| Task | Model | Throughput (QPS) | CPU Latency | GPU Latency |
-|------|-------|------------------|-------------|-------------|
-| Detect | ecdet_s | 239 | 4.18 ms | 4.16 ms |
-| Segment | ecseg_s | 115 | 8.73 ms | 8.72 ms |
-| Pose | ecpose_s | 255 | 3.92 ms | 3.91 ms |
-| OBB | rtdetrv2_obb_hgnetv2_s | 413 | 2.42 ms | 2.40 ms |
+> Semantic segmentation and depth estimation return raw results at model input resolution; `visualize_semseg` resizes back with nearest-neighbor interpolation and `visualize_depth` with bilinear interpolation.
 
-## 📑 Table of Contents
+<details>
+<summary>Semantic segmentation / depth estimation (GTR) example</summary>
 
-- [TensorRT-DETR](#tensorrt-detr)
-  - [✨ Features](#-features)
-  - [🚀 Quick Start (Python)](#-quick-start-python)
-  - [📊 Performance](#-performance)
-  - [📑 Table of Contents](#-table-of-contents)
-  - [Requirements](#requirements)
-  - [🔨 Build and Install](#-build-and-install)
-  - [📦 Model Conversion](#-model-conversion)
-  - [🧩 C++ Examples](#-c-examples)
-  - [🐍 Python Usage](#-python-usage)
-  - [🔧 C++ Usage](#-c-usage)
-  - [License](#license)
-  - [🙏 Acknowledgements](#-acknowledgements)
+```python
+import cv2
+from trtdetr import TRTDETR, visualize_depth, visualize_semseg
 
-## Requirements
+image = cv2.imread("image.jpg")
 
-- CUDA
-- TensorRT
-- CMake >= 3.18
-- C++17 compiler
-- Optional Python binding dependencies: Python Development, pybind11, pip
+sem_model = TRTDETR("gtrsemseg_s.engine", task="semseg", stretch=True)
+sem_res = sem_model.predict(image)          # SemSegRes: labels[H, W] per-pixel class ids
+overlay = visualize_semseg(sem_res, image)  # Cityscapes 19-class overlay
+
+depth_model = TRTDETR("gtrdepth_s.engine", task="depth", stretch=True)
+depth_res = depth_model.predict(image)      # DepthRes: depth[H, W] in meters
+heatmap = visualize_depth(depth_res, image, overlay=True)
+```
+
+</details>
+
+<details>
+<summary>Common inference options</summary>
+
+- `detect_variant`: only applies to `task="detect"`; one of `auto` / `detr` / `detrdeploy` / `rfdetr` / `yolo`. Set explicitly when engine tensor names are non-standard (official RT-DETR / D-FINE / DEIM / LW-DETR use `detrdeploy`).
+- `stretch=True`: stretch directly to the model input size with no letterbox padding. Required for models such as GTR that are trained/evaluated with stretching.
+- `input_size=(w, h)`: force a fixed preprocessing resolution; useful only when the real input size is constant (e.g. video). Does not change the model's native input shape.
+- `mean` / `std`: custom normalization parameters; must be passed as a pair.
+
+</details>
 
 ## 🔨 Build and Install
+
+Requires CUDA, TensorRT, CMake >= 3.18, and a C++17 compiler. Python bindings additionally require Python Development, pybind11, and pip.
 
 Build the C++ library only:
 
@@ -92,6 +104,9 @@ cmake --build build -j$(nproc) --config Release --target install
 
 Build Python bindings and generate a wheel:
 
+<details>
+<summary>Build Python bindings (wheel)</summary>
+
 ```bash
 pip install "pybind11[global]"
 cmake -S . -B build \
@@ -102,61 +117,24 @@ cmake --build build -j$(nproc) --config Release
 pip install dist/trtdetr-*.whl
 ```
 
-With `BUILD_PYTHON=ON`, the build generates `dist/trtdetr-*.whl`
+</details>
 
-> The GLA plugin for [GTR](https://github.com/Intellindust-AI-Lab/GTR) models is compiled automatically with the build (`BUILD_GLA_PLUGIN=ON`). See [assets/export/gtr.md](assets/export/gtr.md) for plugin build details and model conversion.
+> The GLA plugin for [GTR](https://github.com/Intellindust-AI-Lab/GTR) is compiled automatically with the build (`BUILD_GLA_PLUGIN=ON`, enabled by default). See [assets/export/gtr.md](assets/export/gtr.md) for plugin build details and model conversion.
+
+See [examples/README.md](examples/README.md) for C++ example build instructions and build switches.
 
 ## 📦 Model Conversion
 
-The models supported by this project are mainly converted from [EdgeCrafter](https://github.com/Intellindust-AI-Lab/EdgeCrafter). The Python export flow in EdgeCrafter has been partially modified for model conversion; see [assets/export_onnx.py](assets/export_onnx.py). The exported ONNX keeps only the image input `images` and does not require extra inputs such as the original image size.
+Full model support matrix and conversion steps: [assets/export/README.md](assets/export/README.md).
 
-Official dual-input engines from [RT-DETR](https://github.com/lyuwenyu/RT-DETR), [D-FINE](https://github.com/Peterande/D-FINE), [DEIM / DEIMv2](https://github.com/ShihuaHuang95/DEIM), and [LW-DETR](https://github.com/Atten4Vis/LW-DETR) (`images` + `orig_target_sizes`) are also supported natively: the backend fills each image's width/height, stretches to the model input like the official pipeline (no padding), and consumes the original-image pixel boxes directly (`DetectVariant::DETRDeploy`, auto-detected). RF-DETR and YOLO26 end-to-end outputs are supported as well.
+- **Single-input ONNX (`images` → `labels/boxes/scores`)**: RF-DETR, YOLO26, RiO-DETR (OBB), etc. Build the engine directly with `trtexec` after export.
+- **Official dual-input ONNX (`images` + `orig_target_sizes`)**: RT-DETR, D-FINE, DEIM / DEIMv2, LW-DETR, EdgeCrafter, etc. The backend fills each image's width/height automatically, stretches to the model input like the official pipeline, and consumes original-image pixel coordinates directly (`DetectVariant::DETRDeploy`, auto-detected).
+- **EdgeCrafter single-input export**: use the modified [assets/export/export_onnx.py](assets/export/export_onnx.py) in this repo; the exported ONNX keeps only the `images` input.
+- **GTR**: covers detection / instance segmentation / pose / oriented bounding box / semantic segmentation / depth estimation and requires the GLA plugin. See [assets/export/gtr.md](assets/export/gtr.md) for export, engine build, and `stretch=True` inference details.
 
-In addition, oriented object detection (OBB) is based on [RiO-DETR](https://github.com/RicePasteM/RiO-DETR). Its official ONNX has a single `images` input with three outputs (`labels`/`boxes`/`scores`) and can be built into an engine with `trtexec` directly; see [assets/export/README.md](assets/export/README.md) for conversion details.
+## 📊 Performance
 
-After exporting ONNX, you can continue using the TensorRT toolchain to build an engine and deploy inference with this project.
-
-For [GTR](https://github.com/Intellindust-AI-Lab/GTR) (detection / instance segmentation / pose / oriented bounding box / depth estimation), see [assets/export/gtr.md](assets/export/gtr.md) for the plugin build and full conversion flow.
-
-## 🧩 C++ Examples
-
-Build examples from the repository root:
-
-```bash
-cmake -S . -B build \
-  -DTRT_PATH=/path/to/tensorrt \
-  -DBUILD_EXAMPLES=ON
-cmake --build build -j$(nproc) --config Release --target detect segment pose obb mutli_thread
-```
-
-Individual examples can be toggled:
-
-```bash
-cmake -S . -B build \
-  -DTRT_PATH=/path/to/tensorrt \
-  -DBUILD_EXAMPLES=ON \
-  -DBUILD_EXAMPLE_DETECT=ON \
-  -DBUILD_EXAMPLE_SEGMENT=OFF \
-  -DBUILD_EXAMPLE_POSE=OFF \
-  -DBUILD_EXAMPLE_OBB=OFF \
-  -DBUILD_EXAMPLE_MULTI_THREAD=OFF
-```
-
-See [examples/README.md](examples/README.md) for details.
-
-## 🐍 Python Usage
-
-```python
-import cv2
-from trtdetr import TRTDETR
-
-model = TRTDETR("model.engine", task="detect", profile=True, swap_rb=True, conf_thresh=0.25)
-image = cv2.imread("image.jpg")
-result = model.predict(image)
-print(result)
-```
-
-python examples are available under [examples/python](examples/python/).
+Benchmarks measured on an RTX 4070 Ti SUPER (batch=1, FP16 engine, 640×640 input) have moved to a separate document: [assets/performance.en.md](assets/performance.en.md), which also includes how to reproduce them.
 
 ## 🔧 C++ Usage
 
@@ -179,14 +157,13 @@ int main() {
     return 0;
 }
 ```
-cpp examples are available under [examples/cpp](examples/cpp/).
 
-## License
-
-This project is derived from [TensorRT-YOLO](https://github.com/laugh12321/TensorRT-YOLO) (GPL-3.0) and is released under the **GPL-3.0** license. See [LICENSE](LICENSE) for details.
+C++ examples: [examples/cpp](examples/cpp/).
 
 ## 🙏 Acknowledgements
 
-The project structure, TensorRT runtime wrappers, GPU preprocessing, and memory management are modified from [TensorRT-YOLO](https://github.com/laugh12321/TensorRT-YOLO) (Copyright (c) 2025 laugh12321, GPL-3.0). Many thanks to the original author.
-
-The model conversion flow mainly uses [EdgeCrafter](https://github.com/Intellindust-AI-Lab/EdgeCrafter). Thanks to the related open-source projects for their contributions to the TensorRT deployment ecosystem.
+- [TensorRT-YOLO](https://github.com/laugh12321/TensorRT-YOLO) (Copyright (c) 2025 laugh12321, GPL-3.0): project structure, TensorRT runtime wrappers, GPU preprocessing, and memory management are modified from this project.
+- [EdgeCrafter](https://github.com/Intellindust-AI-Lab/EdgeCrafter): detection / instance segmentation / pose / OBB models and the ONNX export flow.
+- [GTR](https://github.com/Intellindust-AI-Lab/GTR): GTR models and the GLA operator; the GLA plugin sources under `modules/trtdetr/plugins/gla/` are vendored from this repository, which also provides semantic segmentation and depth estimation support.
+- Model and inference ecosystem: [RT-DETR](https://github.com/lyuwenyu/RT-DETR), [D-FINE](https://github.com/Peterande/D-FINE), [DEIM / DEIMv2](https://github.com/ShihuaHuang95/DEIM), [LW-DETR](https://github.com/Atten4Vis/LW-DETR), [RF-DETR](https://github.com/roboflow/rf-detr), [ultralytics](https://github.com/ultralytics/ultralytics), [RiO-DETR](https://github.com/RicePasteM/RiO-DETR).
+- [supervision](https://github.com/roboflow/supervision): result data structures and visualization support for detection / pose / classification.

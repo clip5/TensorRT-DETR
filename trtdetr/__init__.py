@@ -294,11 +294,16 @@ def convert_to_sv(result, img_shape: Tuple[int, int]):
             },
         )
     elif isinstance(result, C.result.SegmentRes):
+        restored = getattr(result, "image_masks", None)
+        if restored is not None and restored.size:
+            mask = restored.view(np.bool_)
+        else:
+            mask = paste_masks_in_image(result.masks, result.xyxy, img_shape)
         return sv.Detections(
             xyxy=result.xyxy,
             confidence=result.confidence,
             class_id=result.class_id,
-            mask=paste_masks_in_image(result.masks, result.xyxy, img_shape),
+            mask=mask,
         )
     elif isinstance(result, C.result.PoseRes):
         xy, conf = split_xy_conf(result.kpts)
