@@ -7,7 +7,7 @@ import supervision as sv
 
 from . import c_lib_wrap as C
 
-__all__ = ["TRTDETR"]
+__all__ = ["TRTDETR", "visualize_semseg", "visualize_depth"]
 
 # 自动注册包内自定义插件（如 GTR 的 libgla_plugin.so）：
 # 扫描 trtdetr/libs/ 下匹配 *plugin*.so / *gla*.so 的文件，追加到 TRTDETR_PLUGIN_PATH，
@@ -383,3 +383,99 @@ def paste_masks_in_image(masks: np.ndarray, boxes: np.ndarray, img_shape: Tuple[
         restored = cv2.resize(valid_mask, (im_w, im_h), interpolation=cv2.INTER_LINEAR) >= 0.5
         restored_masks.append(restored)
     return np.array(restored_masks, dtype=bool)
+
+
+# Cityscapes 19-class BGR colormap (trainId order), used by GTR semseg and similar models
+_CITYSCAPES_COLORMAP = np.array(
+    [
+        [128, 64, 128], [244, 35, 235], [70, 70, 70], [102, 102, 156], [190, 153, 153],
+        [153, 153, 153], [250, 170, 30], [220, 220, 0], [107, 142, 35], [152, 251, 152],
+        [70, 130, 180], [220, 20, 60], [255, 0, 0], [0, 0, 142], [0, 0, 70],
+        [0, 60, 100], [0, 80, 100], [0, 0, 230], [119, 110, 110],
+    ],
+    dtype=np.uint8,
+)
+
+
+def visualize_semseg(
+    result: "C.result.SemSegRes",
+    img: np.ndarray,
+    alpha: float = 0.5,
+    colormap: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """
+    Visualize a semantic segmentation result as a colored overlay on the original image.
+
+    The label map is produced at the model input resolution and is resized back to
+    the original image size with nearest-neighbor interpolation (labels must not
+    be interpolated).
+
+    Args:
+        result: SemSegRes returned by `TRTDETR(..., task="semseg").predict()`.
+        img: Original BGR image (HWC uint8) the prediction was made from.
+        alpha: Overlay blend factor; 0 = pure original, 1 = pure segmentation colors.
+        colormap: Optional (num_classes, 3) BGR colormap; defaults to the
+            Cityscapes 19-class colormap. Labels beyond the colormap length are
+            rendered black.
+
+    Returns:
+        np.ndarray: Blended BGR overlay image with the original resolution.
+    """
+    labels = np.asarray(result.labels).reshape(result.height, result.width)
+    im_h, im_w = img.shape[:2]
+    if (labels.shape[0], labels.shape[1]) != (im_h, im_w):
+        labels = cv2.resize(labels, (im_w, im_h), interpolation=cv2.INTER_NEAREST)
+
+    cmap = _CITYSCAPES_COLORMAP if colormap is None else np.asarray(colormap, dtype=np.uint8)
+    n_classes = cmap.shape[0]
+    safe_labels = np.clip(labels, 0, max(n_classes - 1, 0))
+    colored = cmap[safe_labels]
+    # Labels outside the colormap (e.g. more classes than colormap rows) render black
+    colored[labels >= n_classes] = 0
+
+    overlay = cv2.addWeighted(img, 1.0 - alpha, colored, alpha, 0)
+    return overlay
+
+
+def visualize_depth(
+    result: "C.result.DepthRes",
+    img: Optional[np.ndarray] = None,
+    colormap: int = cv2.COLORMAP_INFERNO,
+    percentile: Tuple[float, float] = (2.0, 98.0),
+    overlay: bool = False,
+    alpha: float = 0.6,
+) -> np.ndarray:
+    """
+    Visualize a depth estimation result as a colormap image (optionally blended
+    with the original image).
+
+    The depth map is produced at the model input resolution and is resized back
+    to the original image size with linear interpolation. Values are normalized
+    with the given percentile range for robust contrast.
+
+    Args:
+        result: DepthRes returned by `TRTDETR(..., task="depth").predict()`.
+        img: Optional original BGR image (HWC uint8); when given and `overlay`
+            is True, the colormap is blended onto it.
+        colormap: OpenCV colormap id, default COLORMAP_INFERNO (near = dark,
+            far = bright). Use COLORMAP_TURBO etc. as needed.
+        percentile: (low, high) percentile range used to normalize depth values.
+        overlay: Blend the depth colormap onto the original image instead of
+            returning a standalone depth visualization.
+        alpha: Overlay blend factor when `overlay` is True.
+
+    Returns:
+        np.ndarray: BGR visualization image (original resolution).
+    """
+    depth = np.asarray(result.depth).reshape(result.height, result.width).astype(np.float32)
+    im_h, im_w = (img.shape[:2] if img is not None else (result.height, result.width))
+    if depth.shape != (im_h, im_w):
+        depth = cv2.resize(depth, (im_w, im_h), interpolation=cv2.INTER_LINEAR)
+
+    dmin, dmax = np.percentile(depth, percentile)
+    depth_norm = np.clip((depth - dmin) / (dmax - dmin + 1e-6), 0.0, 1.0)
+    colored = cv2.applyColorMap((depth_norm * 255).astype(np.uint8), colormap)
+
+    if overlay and img is not None:
+        return cv2.addWeighted(img, 1.0 - alpha, colored, alpha, 0)
+    return colored
